@@ -26,6 +26,8 @@ Catalog search is available at `/api/catalog/search?q=...` and uses a portal-con
 
 Operational commerce controls include payment refunds (`POST /api/payments/intents/:id/refund`), inventory reservation release on cancellation, fulfillment reservation finalization, provider webhook state projection for payments and shipments, seller settlement and payout APIs, fraud-review queues, and privacy access/erasure request workflows. HTTP/JSON providers use bounded timeouts, retries, exponential backoff, and per-connector circuit breakers; tune these with `PROVIDER_TIMEOUT_MS`, `PROVIDER_RETRIES`, `PROVIDER_FAILURE_THRESHOLD`, and `PROVIDER_CIRCUIT_RESET_MS`.
 
+The control plane supports health-aware data-plane candidates (`/api/admin/topology/candidates`), fulfillment nodes and node inventory (`/api/admin/fulfillment/nodes`), configurable advertising campaigns and event attribution (`/api/admin/ads/campaigns`, `/api/ads/events`), compliance controls, backup verification records, integration health checks, and aggregated analytics. Runtime clients can use `sdk/mobile-client.mjs` from React Native, Expo, Capacitor, or another mobile shell with secure injected token storage.
+
 ## Build and migrate
 
 ```bash
@@ -85,6 +87,9 @@ npm run check:server
 npm run test:kernel
 npm run build
 npm run test:e2e
+npm run test:load
 ```
 
 The E2E suite must run against a migrated, seeded disposable database in CI. Production deploys must also validate backups, restore procedures, secret rotation, connector health, outbox lag, database pool saturation, error rate, latency, and tenant-isolation probes.
+
+`test:load` is a bounded smoke/load check. Configure `LOAD_BASE_URL`, `LOAD_REQUESTS`, and `LOAD_CONCURRENCY`; use a dedicated disposable environment for larger capacity tests.

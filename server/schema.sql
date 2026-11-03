@@ -736,6 +736,136 @@ create table if not exists tenant_data_routes (
 );
 create index if not exists tenant_data_routes_lookup_idx on tenant_data_routes (tenant_id, universe_id, effective_from, effective_until);
 
+create table if not exists tenant_data_route_candidates (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  universe_id text,
+  data_plane_id uuid not null references data_planes(id),
+  shard_key text not null,
+  region_key text not null,
+  priority integer not null default 100,
+  weight integer not null default 100,
+  minimum_health numeric(5,4) not null default 0.95 check (minimum_health between 0 and 1),
+  health_score numeric(5,4) not null default 1 check (health_score between 0 and 1),
+  last_health_at timestamptz,
+  status text not null default 'active' check (status in ('active','draining','disabled')),
+  effective_from timestamptz not null default now(),
+  effective_until timestamptz,
+  unique (tenant_id, universe_id, shard_key, region_key)
+);
+create index if not exists tenant_route_candidates_lookup_idx on tenant_data_route_candidates (tenant_id, universe_id, shard_key, status, priority);
+
+create table if not exists fulfillment_nodes (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  universe_id text not null,
+  node_key text not null,
+  node_type text not null default 'warehouse' check (node_type in ('warehouse','store','seller','carrier','pickup_point','micro_fulfillment')),
+  region_key text not null,
+  country_code char(2),
+  address jsonb not null default '{}'::jsonb,
+  capabilities jsonb not null default '{}'::jsonb,
+  operating_hours jsonb not null default '{}'::jsonb,
+  status text not null default 'active' check (status in ('active','draining','disabled')),
+  priority integer not null default 100,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (tenant_id, universe_id, node_key)
+);
+create index if not exists fulfillment_nodes_resolution_idx on fulfillment_nodes (tenant_id, universe_id, region_key, status, priority);
+
+create table if not exists fulfillment_node_inventory (
+  tenant_id text not null references tenants(id) on delete cascade,
+  node_id uuid not null references fulfillment_nodes(id) on delete cascade,
+  product_id uuid not null references products(id) on delete cascade,
+  available integer not null default 0 check (available >= 0),
+  reserved integer not null default 0 check (reserved >= 0),
+  reorder_point integer not null default 0,
+  version bigint not null default 0,
+  updated_at timestamptz not null default now(),
+  primary key (tenant_id, node_id, product_id)
+);
+
+create table if not exists advertising_campaigns (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  universe_id text,
+  campaign_key text not null,
+  name text not null,
+  status text not null default 'draft' check (status in ('draft','active','paused','completed')),
+  budget numeric(19,4) not null default 0 check (budget >= 0),
+  daily_budget numeric(19,4) not null default 0 check (daily_budget >= 0),
+  bid numeric(19,4) not null default 0 check (bid >= 0),
+  currency char(3) not null default 'USD',
+  targeting jsonb not null default '{}'::jsonb,
+  product_ids jsonb not null default '[]'::jsonb,
+  starts_at timestamptz,
+  ends_at timestamptz,
+  created_by uuid references users(id),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (tenant_id, universe_id, campaign_key)
+);
+create index if not exists advertising_campaigns_active_idx on advertising_campaigns (tenant_id, universe_id, status, starts_at, ends_at);
+
+create table if not exists advertising_events (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  universe_id text,
+  campaign_id uuid references advertising_campaigns(id) on delete set null,
+  event_type text not null check (event_type in ('impression','click','add_to_cart','purchase')),
+  user_id uuid references users(id) on delete set null,
+  product_id uuid references products(id) on delete set null,
+  auction jsonb not null default '{}'::jsonb,
+  value numeric(19,4) not null default 0,
+  currency char(3),
+  created_at timestamptz not null default now()
+);
+create index if not exists advertising_events_campaign_idx on advertising_events (tenant_id, campaign_id, event_type, created_at desc);
+
+create table if not exists compliance_controls (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  control_key text not null,
+  framework text not null,
+  owner text,
+  status text not null default 'planned' check (status in ('planned','implemented','verified','exception')),
+  evidence jsonb not null default '{}'::jsonb,
+  review_interval_days integer not null default 90,
+  last_reviewed_at timestamptz,
+  next_review_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (tenant_id, control_key, framework)
+);
+
+create table if not exists backup_runs (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text references tenants(id) on delete cascade,
+  backup_type text not null check (backup_type in ('snapshot','logical','object','configuration')),
+  storage_ref text not null,
+  status text not null default 'started' check (status in ('started','completed','failed','verified')),
+  checksum text,
+  size_bytes bigint,
+  started_at timestamptz not null default now(),
+  completed_at timestamptz,
+  verified_at timestamptz,
+  metadata jsonb not null default '{}'::jsonb
+);
+
+create table if not exists integration_health_checks (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  service_type text not null,
+  connector_key text not null,
+  status text not null check (status in ('healthy','degraded','unavailable','unknown')),
+  latency_ms numeric(12,3),
+  checked_at timestamptz not null default now(),
+  error text,
+  metadata jsonb not null default '{}'::jsonb
+);
+create index if not exists integration_health_latest_idx on integration_health_checks (tenant_id, service_type, connector_key, checked_at desc);
+
 create table if not exists module_definitions (
   id uuid primary key default gen_random_uuid(),
   tenant_id text not null references tenants(id) on delete cascade,
@@ -998,4 +1128,4 @@ create table if not exists resource_links (
 create index if not exists resource_links_from_idx on resource_links (tenant_id, universe_id, from_id, link_type);
 
 create or replace function set_updated_at() returns trigger language plpgsql as $$ begin new.updated_at = now(); return new; end $$;
-do $$ declare table_name text; begin foreach table_name in array array['tenants','products','carts','orders','payment_intents','payment_connectors','service_connectors','provider_secrets','runtime_config','entity_types','entity_records','workflow_definitions','module_definitions','value_accounts','data_planes','return_requests','exchange_requests','refunds','shipments','command_executions','resource_definitions','resource_records','order_inventory_reservations','seller_payouts','privacy_requests','fraud_reviews','notification_deliveries'] loop execute format('drop trigger if exists %I_updated_at on %I', table_name, table_name); execute format('create trigger %I_updated_at before update on %I for each row execute function set_updated_at()', table_name, table_name); end loop; end $$;
+do $$ declare table_name text; begin foreach table_name in array array['tenants','products','carts','orders','payment_intents','payment_connectors','service_connectors','provider_secrets','runtime_config','entity_types','entity_records','workflow_definitions','module_definitions','value_accounts','data_planes','return_requests','exchange_requests','refunds','shipments','command_executions','resource_definitions','resource_records','order_inventory_reservations','seller_payouts','privacy_requests','fraud_reviews','notification_deliveries','fulfillment_nodes','fulfillment_node_inventory','advertising_campaigns','compliance_controls'] loop execute format('drop trigger if exists %I_updated_at on %I', table_name, table_name); execute format('create trigger %I_updated_at before update on %I for each row execute function set_updated_at()', table_name, table_name); end loop; end $$;

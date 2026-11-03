@@ -36,7 +36,14 @@
     "taxEngines": {"configurationSource":"database", "adapterContract":"TaxEngine", "selection":"tenant-region-priority"},
     "shippingCarriers": {"configurationSource":"database", "adapterContract":"ShippingCarrier", "selection":"tenant-region-capability"},
     "searchProviders": {"configurationSource":"database", "adapterContract":"SearchProvider", "selection":"tenant-universe-priority"},
-    "recommendationProviders": {"configurationSource":"database", "adapterContract":"RecommendationProvider", "selection":"tenant-universe-channel"}
+    "recommendationProviders": {"configurationSource":"database", "adapterContract":"RecommendationProvider", "selection":"tenant-universe-channel"},
+    "fraudProviders": {"configurationSource":"database", "adapterContract":"FraudProvider", "selection":"tenant-region-risk-tier"},
+    "notificationProviders": {"configurationSource":"database", "adapterContract":"NotificationProvider", "selection":"tenant-channel-locale"},
+    "fulfillmentNodes": {"configurationSource":"database", "adapterContract":"FulfillmentNode", "selection":"tenant-region-capacity-priority"},
+    "advertisingProviders": {"configurationSource":"database", "adapterContract":"AdvertisingProvider", "selection":"tenant-universe-placement"},
+    "dataPlaneCandidates": {"configurationSource":"database", "adapterContract":"DataPlane", "selection":"tenant-shard-health-priority"},
+    "complianceControls": {"configurationSource":"database", "adapterContract":"ComplianceControl", "selection":"tenant-framework-control"},
+    "mobileClients": {"configurationSource":"sdk", "adapterContract":"MarketlyMobileClient", "selection":"runtime-context"}
   },
   "connectorServiceTypes": ["payment","logistics","tax","search","recommendations","fraud","identity","notifications","media","analytics","support","pricing","translation","returns","fulfillment"],
   "moduleDefinitions": [

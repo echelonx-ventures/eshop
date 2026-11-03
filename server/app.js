@@ -101,6 +101,29 @@ app.get('/api/recommendations', asyncRoute(async (req, res) => {
   res.json({data:result.rows.map(productResponse),source:'catalog'});
 }));
 
+app.get('/api/fulfillment/options', asyncRoute(async (req, res) => {
+  requireBody(req.query, ['productId','quantity']);
+  const quantity = Number(req.query.quantity);
+  if (!Number.isInteger(quantity) || quantity < 1) throw new HttpError(400, 'quantity must be a positive integer', 'invalid_fulfillment_quantity');
+  const result = await query(`select n.id,n.node_key as "nodeKey",n.node_type as "nodeType",n.region_key as "regionKey",n.country_code as "countryCode",n.address,n.capabilities,ni.available,ni.reserved from fulfillment_nodes n join fulfillment_node_inventory ni on ni.node_id = n.id and ni.tenant_id = n.tenant_id where n.tenant_id = $1 and n.universe_id = $2 and n.status = 'active' and ni.product_id = $3 and ni.available >= $4 order by case when n.region_key = $5 then 0 else 1 end,n.priority asc,ni.available desc`, [req.context.tenantId,req.context.universeId,req.query.productId,quantity,req.context.region]);
+  const legacy = result.rowCount ? [] : (await query(`select null::uuid as id,'default' as "nodeKey",'legacy_inventory' as "nodeType",$1 as "regionKey",$2 as "countryCode",'{}'::jsonb as address,'{}'::jsonb as capabilities,available,reserved from inventory_items where tenant_id = $3 and product_id = $4 and location_code = 'default' and available >= $5`, [req.context.region,req.context.countryCode,req.context.tenantId,req.query.productId,quantity])).rows;
+  res.json({data:[...result.rows,...legacy].map(option => ({...option,available:Number(option.available),reserved:Number(option.reserved)})),routing:{requestedRegion:req.context.region,requestedCountry:req.context.countryCode}});
+}));
+
+app.get('/api/ads/placements', asyncRoute(async (req, res) => {
+  const placement = req.query.placement || 'search';
+  const limit = Math.min(20, Math.max(1, Number(req.query.limit || 3)));
+  const result = await query(`select id,name,bid,currency,targeting,product_ids as "productIds" from advertising_campaigns where tenant_id = $1 and (universe_id = $2 or universe_id is null) and status = 'active' and (starts_at is null or starts_at <= now()) and (ends_at is null or ends_at > now()) and coalesce(targeting->>'placements','') in ('', $3) order by bid desc,created_at asc limit $4`, [req.context.tenantId,req.context.universeId,placement,limit]);
+  res.json({data:result.rows.map(campaign => ({...campaign,bid:Number(campaign.bid),placement}))});
+}));
+
+app.post('/api/ads/events', asyncRoute(async (req, res) => {
+  requireBody(req.body, ['eventType']);
+  if (!['impression','click','add_to_cart','purchase'].includes(req.body.eventType)) throw new HttpError(400, 'Unsupported advertising event type', 'invalid_ad_event');
+  const result = await query(`insert into advertising_events (tenant_id,universe_id,campaign_id,event_type,user_id,product_id,auction,value,currency) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id,event_type as "eventType",created_at as "createdAt"`, [req.context.tenantId,req.context.universeId,req.body.campaignId || null,req.body.eventType,req.user?.sub || null,req.body.productId || null,req.body.auction || {},Number(req.body.value || 0),req.body.currency || req.context.currency]);
+  res.status(202).json({data:result.rows[0]});
+}));
+
 function publicUser(user) { return {id:user.id, email:user.email, firstName:user.first_name, lastName:user.last_name, role:user.role}; }
 function productResponse(row) { return {...row, price:Number(row.price), compareAtPrice:row.compare_at_price === null ? null : Number(row.compare_at_price), rating:Number(row.rating), reviewCount:Number(row.review_count), media:row.media || [], attributes:row.attributes || {}}; }
 
@@ -713,6 +736,58 @@ app.post('/api/admin/fraud-reviews/:id/transition', requireAuth, requireRole('ad
   res.json({data:result.rows[0]});
 }));
 
+app.get('/api/admin/compliance/controls', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select id,control_key as "controlKey",framework,owner,status,evidence,review_interval_days as "reviewIntervalDays",last_reviewed_at as "lastReviewedAt",next_review_at as "nextReviewAt" from compliance_controls where tenant_id = $1 order by framework,control_key`, [req.context.tenantId]);
+  res.json({data:result.rows});
+}));
+
+app.put('/api/admin/compliance/controls/:key', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['framework']);
+  const result = await query(`insert into compliance_controls (tenant_id,control_key,framework,owner,status,evidence,review_interval_days,last_reviewed_at,next_review_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict (tenant_id,control_key,framework) do update set owner = excluded.owner,status = excluded.status,evidence = excluded.evidence,review_interval_days = excluded.review_interval_days,last_reviewed_at = excluded.last_reviewed_at,next_review_at = excluded.next_review_at returning id,control_key as "controlKey",framework,owner,status,evidence,review_interval_days as "reviewIntervalDays",last_reviewed_at as "lastReviewedAt",next_review_at as "nextReviewAt"`, [req.context.tenantId,req.params.key,req.body.framework,req.body.owner || null,req.body.status || 'planned',req.body.evidence || {},Number(req.body.reviewIntervalDays || 90),req.body.lastReviewedAt || null,req.body.nextReviewAt || null]);
+  await query(`insert into audit_events (tenant_id,actor_id,action,resource_type,resource_id,metadata) values ($1,$2,'compliance.control.updated','compliance_control',$3,$4)`, [req.context.tenantId,req.user.sub,result.rows[0].id,{controlKey:req.params.key,framework:req.body.framework,status:req.body.status || 'planned'}]);
+  res.json({data:result.rows[0]});
+}));
+
+app.get('/api/admin/backups', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select id,backup_type as "backupType",storage_ref as "storageRef",status,checksum,size_bytes as "sizeBytes",started_at as "startedAt",completed_at as "completedAt",verified_at as "verifiedAt",metadata from backup_runs where tenant_id = $1 or tenant_id is null order by started_at desc limit 100`, [req.context.tenantId]);
+  res.json({data:result.rows});
+}));
+
+app.post('/api/admin/backups', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['backupType','storageRef']);
+  if (!['snapshot','logical','object','configuration'].includes(req.body.backupType)) throw new HttpError(400, 'Unsupported backup type', 'invalid_backup_type');
+  const result = await query(`insert into backup_runs (tenant_id,backup_type,storage_ref,status,checksum,size_bytes,metadata) values ($1,$2,$3,$4,$5,$6,$7) returning id,backup_type as "backupType",storage_ref as "storageRef",status,checksum,size_bytes as "sizeBytes",started_at as "startedAt",metadata`, [req.context.tenantId,req.body.backupType,req.body.storageRef,req.body.status || 'started',req.body.checksum || null,req.body.sizeBytes || null,req.body.metadata || {createdBy:req.user.sub}]);
+  res.status(202).json({data:result.rows[0]});
+}));
+
+app.post('/api/admin/backups/:id/verify', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`update backup_runs set status = 'verified',verified_at = now(),completed_at = coalesce(completed_at,now()),metadata = metadata || $1::jsonb where id = $2 and (tenant_id = $3 or tenant_id is null) returning id,backup_type as "backupType",storage_ref as "storageRef",status,checksum,verified_at as "verifiedAt"`, [JSON.stringify({verifiedBy:req.user.sub}),req.params.id,req.context.tenantId]);
+  if (!result.rowCount) throw new HttpError(404, 'Backup run was not found', 'backup_not_found');
+  res.json({data:result.rows[0]});
+}));
+
+app.get('/api/admin/analytics/summary', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const days = Math.min(90, Math.max(1, Number(req.query.days || 30)));
+  const [events, orders, ads] = await Promise.all([
+    query(`select event_type as "eventType",count(*)::int as count from platform_events where tenant_id = $1 and time >= now() - ($2 * interval '1 day') group by event_type order by count desc`, [req.context.tenantId,days]),
+    query(`select status,count(*)::int as count,coalesce(sum(total),0) as total from orders where tenant_id = $1 and created_at >= now() - ($2 * interval '1 day') group by status order by status`, [req.context.tenantId,days]),
+    query(`select event_type as "eventType",count(*)::int as count,coalesce(sum(value),0) as value from advertising_events where tenant_id = $1 and created_at >= now() - ($2 * interval '1 day') group by event_type order by event_type`, [req.context.tenantId,days])
+  ]);
+  res.json({data:{days,events:events.rows,orders:orders.rows.map(row => ({...row,total:Number(row.total)})),advertising:ads.rows.map(row => ({...row,value:Number(row.value)})),slo:sloSnapshot(days * 86400000)}});
+}));
+
+app.post('/api/admin/integrations/:serviceType/:key/health', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const started = process.hrtime.bigint();
+  let status = 'healthy'; let error = null; let result = null;
+  try {
+    const connector = await resolveConnector(req.context, req.params.serviceType, req.params.key);
+    result = await executeConnector({connector,operation:req.body.operation || 'test',context:req.context,payload:req.body.payload || {}});
+  } catch (failure) { status = failure.code === 'connector_unavailable' ? 'unavailable' : 'degraded'; error = failure.message; }
+  const latency = Number(process.hrtime.bigint() - started) / 1e6;
+  const saved = await query(`insert into integration_health_checks (tenant_id,service_type,connector_key,status,latency_ms,error,metadata) values ($1,$2,$3,$4,$5,$6,$7) returning id,status,latency_ms as "latencyMs",checked_at as "checkedAt",error,metadata`, [req.context.tenantId,req.params.serviceType,req.params.key,status,latency,error,{operation:req.body.operation || 'test',result:status === 'healthy' ? result : undefined}]);
+  res.status(status === 'healthy' ? 200 : 503).json({data:saved.rows[0]});
+}));
+
 app.get('/api/admin/connectors/:serviceType', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
   const result = await query(`select id,service_type as "serviceType",universe_id as "universeId",connector_key as "connectorKey",adapter_module as "adapterModule",enabled,priority,regions,country_codes as "countryCodes",currencies,locales,channels,capabilities,config,secret_ref is not null as "secretConfigured",effective_from as "effectiveFrom",effective_until as "effectiveUntil" from service_connectors where tenant_id = $1 and service_type = $2 order by priority, connector_key`, [req.context.tenantId, req.params.serviceType]);
   res.json({data:result.rows});
@@ -778,6 +853,57 @@ app.put('/api/admin/topology/planes/:key', requireAuth, requireRole('admin','own
 app.put('/api/admin/topology/routes', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
   requireBody(req.body, ['tenantId','dataPlaneId','shardKey']);
   const result = await query(`insert into tenant_data_routes (tenant_id,universe_id,data_plane_id,shard_key,weight,effective_until) values ($1,$2,$3,$4,$5,$6) on conflict (tenant_id,universe_id,shard_key) do update set data_plane_id = excluded.data_plane_id,weight = excluded.weight,effective_until = excluded.effective_until returning tenant_id as "tenantId",universe_id as "universeId",data_plane_id as "dataPlaneId",shard_key as "shardKey",weight,effective_from as "effectiveFrom",effective_until as "effectiveUntil"`, [req.body.tenantId, req.body.universeId || null, req.body.dataPlaneId, req.body.shardKey, Number(req.body.weight || 100), req.body.effectiveUntil || null]);
+  res.json({data:result.rows[0]});
+}));
+
+app.get('/api/admin/topology/candidates', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select c.id,c.tenant_id as "tenantId",c.universe_id as "universeId",c.shard_key as "shardKey",c.region_key as "regionKey",c.data_plane_id as "dataPlaneId",p.plane_key as "planeKey",c.priority,c.weight,c.minimum_health as "minimumHealth",c.health_score as "healthScore",c.status,c.last_health_at as "lastHealthAt",c.effective_from as "effectiveFrom",c.effective_until as "effectiveUntil" from tenant_data_route_candidates c join data_planes p on p.id = c.data_plane_id where c.tenant_id = $1 order by c.shard_key,c.priority,c.region_key`, [req.context.tenantId]);
+  res.json({data:result.rows});
+}));
+
+app.put('/api/admin/topology/candidates/:regionKey', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['dataPlaneId','shardKey']);
+  const result = await query(`insert into tenant_data_route_candidates (tenant_id,universe_id,data_plane_id,shard_key,region_key,priority,weight,minimum_health,health_score,status,effective_until) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) on conflict (tenant_id,universe_id,shard_key,region_key) do update set data_plane_id = excluded.data_plane_id,priority = excluded.priority,weight = excluded.weight,minimum_health = excluded.minimum_health,status = excluded.status,effective_until = excluded.effective_until returning id,universe_id as "universeId",data_plane_id as "dataPlaneId",shard_key as "shardKey",region_key as "regionKey",priority,weight,minimum_health as "minimumHealth",health_score as "healthScore",status,last_health_at as "lastHealthAt"`, [req.context.tenantId,req.body.universeId || req.context.universeId,req.body.dataPlaneId,req.body.shardKey,req.params.regionKey,Number(req.body.priority || 100),Number(req.body.weight || 100),Number(req.body.minimumHealth ?? 0.95),Number(req.body.healthScore ?? 1),req.body.status || 'active',req.body.effectiveUntil || null]);
+  await query(`insert into audit_events (tenant_id,actor_id,action,resource_type,resource_id,metadata) values ($1,$2,'topology.candidate.updated','data_plane_route_candidate',$3,$4)`, [req.context.tenantId,req.user.sub,result.rows[0].id,{regionKey:req.params.regionKey,shardKey:req.body.shardKey}]);
+  res.json({data:result.rows[0]});
+}));
+
+app.post('/api/admin/topology/candidates/:id/health', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['healthScore']);
+  const healthScore = Number(req.body.healthScore);
+  if (!Number.isFinite(healthScore) || healthScore < 0 || healthScore > 1) throw new HttpError(400, 'healthScore must be between 0 and 1', 'invalid_health_score');
+  const status = req.body.status || (healthScore > 0 ? 'active' : 'draining');
+  const result = await query(`update tenant_data_route_candidates set health_score = $1,last_health_at = now(),status = $2 where id = $3 and tenant_id = $4 returning id,region_key as "regionKey",health_score as "healthScore",status,last_health_at as "lastHealthAt"`, [healthScore,status,req.params.id,req.context.tenantId]);
+  if (!result.rowCount) throw new HttpError(404, 'Routing candidate was not found', 'routing_candidate_not_found');
+  res.json({data:result.rows[0]});
+}));
+
+app.get('/api/admin/fulfillment/nodes', requireAuth, requireRole('admin','owner','seller'), asyncRoute(async (req, res) => {
+  const result = await query(`select id,node_key as "nodeKey",universe_id as "universeId",node_type as "nodeType",region_key as "regionKey",country_code as "countryCode",address,capabilities,operating_hours as "operatingHours",status,priority,created_at as "createdAt",updated_at as "updatedAt" from fulfillment_nodes where tenant_id = $1 and universe_id = $2 order by priority,node_key`, [req.context.tenantId,req.context.universeId]);
+  res.json({data:result.rows});
+}));
+
+app.put('/api/admin/fulfillment/nodes/:key', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['regionKey']);
+  const result = await query(`insert into fulfillment_nodes (tenant_id,universe_id,node_key,node_type,region_key,country_code,address,capabilities,operating_hours,status,priority) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) on conflict (tenant_id,universe_id,node_key) do update set node_type = excluded.node_type,region_key = excluded.region_key,country_code = excluded.country_code,address = excluded.address,capabilities = excluded.capabilities,operating_hours = excluded.operating_hours,status = excluded.status,priority = excluded.priority returning id,node_key as "nodeKey",node_type as "nodeType",region_key as "regionKey",country_code as "countryCode",address,capabilities,operating_hours as "operatingHours",status,priority,created_at as "createdAt",updated_at as "updatedAt"`, [req.context.tenantId,req.context.universeId,req.params.key,req.body.nodeType || 'warehouse',req.body.regionKey,req.body.countryCode || req.context.countryCode,req.body.address || {},req.body.capabilities || {},req.body.operatingHours || {},req.body.status || 'active',Number(req.body.priority || 100)]);
+  res.json({data:result.rows[0]});
+}));
+
+app.put('/api/admin/fulfillment/nodes/:nodeId/inventory/:productId', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const quantity = Number(req.body.available);
+  if (!Number.isInteger(quantity) || quantity < 0) throw new HttpError(400, 'available must be a non-negative integer', 'invalid_node_inventory');
+  const result = await query(`insert into fulfillment_node_inventory (tenant_id,node_id,product_id,available,reserved,reorder_point) values ($1,$2,$3,$4,$5,$6) on conflict (tenant_id,node_id,product_id) do update set available = excluded.available,reorder_point = excluded.reorder_point,version = fulfillment_node_inventory.version + 1,updated_at = now() returning node_id as "nodeId",product_id as "productId",available,reserved,reorder_point as "reorderPoint",version,updated_at as "updatedAt"`, [req.context.tenantId,req.params.nodeId,req.params.productId,quantity,Number(req.body.reserved || 0),Number(req.body.reorderPoint || 0)]);
+  res.json({data:result.rows[0]});
+}));
+
+app.get('/api/admin/ads/campaigns', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select id,campaign_key as "campaignKey",name,universe_id as "universeId",status,budget,daily_budget as "dailyBudget",bid,currency,targeting,product_ids as "productIds",starts_at as "startsAt",ends_at as "endsAt" from advertising_campaigns where tenant_id = $1 order by created_at desc`, [req.context.tenantId]);
+  res.json({data:result.rows});
+}));
+
+app.put('/api/admin/ads/campaigns/:key', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['name']);
+  const result = await query(`insert into advertising_campaigns (tenant_id,universe_id,campaign_key,name,status,budget,daily_budget,bid,currency,targeting,product_ids,starts_at,ends_at,created_by) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) on conflict (tenant_id,universe_id,campaign_key) do update set name = excluded.name,status = excluded.status,budget = excluded.budget,daily_budget = excluded.daily_budget,bid = excluded.bid,currency = excluded.currency,targeting = excluded.targeting,product_ids = excluded.product_ids,starts_at = excluded.starts_at,ends_at = excluded.ends_at returning id,campaign_key as "campaignKey",name,status,budget,daily_budget as "dailyBudget",bid,currency,targeting,product_ids as "productIds",starts_at as "startsAt",ends_at as "endsAt"`, [req.context.tenantId,req.body.universeId || req.context.universeId,req.params.key,req.body.name,req.body.status || 'draft',Number(req.body.budget || 0),Number(req.body.dailyBudget || 0),Number(req.body.bid || 0),req.body.currency || req.context.currency,req.body.targeting || {},JSON.stringify(req.body.productIds || []),req.body.startsAt || null,req.body.endsAt || null,req.user.sub]);
   res.json({data:result.rows[0]});
 }));
 
