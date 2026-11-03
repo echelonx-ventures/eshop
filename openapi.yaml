@@ -1,0 +1,121 @@
+openapi: 3.0.3
+info:
+  title: Marketly Platform API
+  version: 1.0.0
+  description: Configurable multi-tenant commerce and marketplace platform API.
+servers:
+  - url: http://localhost:8899/api
+security:
+  - bearerAuth: []
+paths:
+  /auth/login:
+    post:
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: {type: string, format: email}
+                password: {type: string, format: password}
+      responses: {'200': {description: Authenticated session}, '401': {description: Invalid credentials}}
+  /auth/logout:
+    post:
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [refreshToken], properties: {refreshToken: {type: string}}}
+      responses: {'204': {description: Refresh token revoked}}
+  /catalog/search:
+    get:
+      security: []
+      parameters:
+        - {name: q, in: query, required: true, schema: {type: string}}
+        - {name: page, in: query, schema: {type: integer}}
+        - {name: pageSize, in: query, schema: {type: integer}}
+      responses: {'200': {description: Search results}, '503': {description: Search unavailable}}
+  /checkout/quote:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [shippingAddress]
+              properties:
+                shippingAddress: {type: object}
+                shippingOptionId: {type: string}
+                couponCode: {type: string}
+      responses: {'200': {description: Checkout quote}, '422': {description: Invalid promotion or delivery}}
+  /payments/intents/{id}/refund:
+    post:
+      parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses: {'201': {description: Refund succeeded}, '202': {description: Refund pending}}
+  /orders/{id}/disputes:
+    post:
+      parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [disputeType, reason]
+              properties:
+                disputeType: {type: string}
+                reason: {type: string}
+                amount: {type: number}
+                evidence: {type: object}
+      responses: {'201': {description: Dispute opened}}
+  /notifications:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [eventType, channel, recipient]
+              properties:
+                eventType: {type: string}
+                channel: {type: string}
+                recipient: {type: string}
+                payload: {type: object}
+      responses: {'201': {description: Notification sent}, '202': {description: Notification queued}}
+  /admin/promotions/{key}:
+    put:
+      parameters: [{name: key, in: path, required: true, schema: {type: string}}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, discountType]
+              properties:
+                name: {type: string}
+                discountType: {type: string, enum: [percentage, fixed, free_shipping]}
+                discountValue: {type: number}
+                minimumSubtotal: {type: number}
+                conditions: {type: object}
+      responses: {'200': {description: Promotion saved}}
+  /admin/topology/candidates/{regionKey}:
+    put:
+      parameters: [{name: regionKey, in: path, required: true, schema: {type: string}}]
+      responses: {'200': {description: Routing candidate saved}}
+  /admin/fulfillment/nodes/{key}:
+    put:
+      parameters: [{name: key, in: path, required: true, schema: {type: string}}]
+      responses: {'200': {description: Fulfillment node saved}}
+  /admin/backups/{id}/verify:
+    post:
+      parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses: {'200': {description: Backup verified}}
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer, bearerFormat: JWT}

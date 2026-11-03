@@ -59,3 +59,11 @@ export async function rotateRefreshToken(rawToken, context) {
   const user = {id:stored.user_id, email:stored.email, role:stored.role};
   return {user, accessToken:issueAccessToken(user, context), refreshToken:await issueRefreshToken(user, context)};
 }
+
+export async function revokeRefreshToken(rawToken, context) {
+  if (!rawToken) return false;
+  const stored = (await repositories.identity.findRefreshToken(hashToken(rawToken), context.tenantId)).rows[0];
+  if (!stored) return false;
+  await repositories.identity.revokeRefreshToken(stored.id);
+  return true;
+}

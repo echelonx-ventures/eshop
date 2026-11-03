@@ -28,6 +28,8 @@ Operational commerce controls include payment refunds (`POST /api/payments/inten
 
 The control plane supports health-aware data-plane candidates (`/api/admin/topology/candidates`), fulfillment nodes and node inventory (`/api/admin/fulfillment/nodes`), configurable advertising campaigns and event attribution (`/api/admin/ads/campaigns`, `/api/ads/events`), compliance controls, backup verification records, integration health checks, and aggregated analytics. Runtime clients can use `sdk/mobile-client.mjs` from React Native, Expo, Capacitor, or another mobile shell with secure injected token storage.
 
+Promotions and coupons are managed through `/api/admin/promotions`; checkout accepts `couponCode` and records atomic redemptions. Notifications, disputes, seller order views, and refresh-token logout are available through their authenticated API routes. The versioned API contract is `openapi.yaml`; operational procedures are documented in `OPERATIONS_RUNBOOK.md`.
+
 ## Build and migrate
 
 ```bash

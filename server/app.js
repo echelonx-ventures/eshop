@@ -8,7 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {config} from './config.js';
 import {capabilities, health, query, resources, withTenant} from './db.js';
 import {resolveContext, requireRole} from './context.js';
-import {authenticate, createUser, requireAuth, rotateRefreshToken} from './auth.js';
+import {authenticate, createUser, requireAuth, revokeRefreshToken, rotateRefreshToken} from './auth.js';
 import {asyncRoute, HttpError, pageParams, requireBody} from './http.js';
 import {executeConnector, resolveConnector} from './connectors.js';
 import {publicRuntimeConfig} from './runtime-config.js';
@@ -74,6 +74,31 @@ app.post('/api/analytics/events', requireAuth, asyncRoute(async (req, res) => {
   if (!/^analytics\.[a-z][a-z0-9_.-]{1,80}$/.test(req.body.type)) throw new HttpError(400, 'Analytics event types must use the analytics.* namespace', 'invalid_analytics_event');
   const event = await publishEvent({type:req.body.type,source:'marketly:web',subject:req.body.subject || req.user.sub,data:req.body.data || {},context:req.context,correlationId:req.header('x-correlation-id')});
   res.status(202).json({data:{eventId:event.envelope.id,accepted:true}});
+}));
+
+app.get('/api/notifications', requireAuth, asyncRoute(async (req, res) => {
+  const {page,pageSize,offset} = pageParams(req.query, {page:1,pageSize:50,maxPageSize:100});
+  const result = await query(`select id,event_type as "eventType",channel,status,payload,provider_reference as "providerReference",created_at as "createdAt" from notification_deliveries where tenant_id = $1 and user_id = $2 order by created_at desc limit $3 offset $4`, [req.context.tenantId,req.user.sub,pageSize,offset]);
+  res.json({data:result.rows,pagination:{page,pageSize}});
+}));
+
+app.post('/api/notifications', requireAuth, asyncRoute(async (req, res) => {
+  requireBody(req.body, ['eventType','channel','recipient']);
+  const inserted = await query(`insert into notification_deliveries (tenant_id,user_id,event_type,channel,recipient,payload) values ($1,$2,$3,$4,$5,$6) returning id,event_type as "eventType",channel,recipient,status,payload,created_at as "createdAt"`, [req.context.tenantId,req.user.sub,req.body.eventType,req.body.channel,req.body.recipient,req.body.payload || {}]);
+  let delivery = inserted.rows[0];
+  try {
+    const connector = await resolveConnector(req.context, 'notifications', req.body.connectorKey);
+    const provider = await executeConnector({connector,operation:'sendNotification',context:req.context,payload:{delivery,request:req.body}});
+    const status = provider.status === 'failed' ? 'failed' : 'sent';
+    const updated = await query(`update notification_deliveries set status = $1,attempts = attempts + 1,provider_reference = $2,updated_at = now() where id = $3 returning id,event_type as "eventType",channel,recipient,status,provider_reference as "providerReference",created_at as "createdAt"`, [status,provider.providerReference || null,delivery.id]);
+    delivery = updated.rows[0];
+  } catch (error) {
+    if (error.code !== 'connector_unavailable') {
+      await query(`update notification_deliveries set status = 'failed',attempts = attempts + 1,last_error = $1,updated_at = now() where id = $2`, [error.message.slice(0,500),delivery.id]);
+      throw error;
+    }
+  }
+  res.status(delivery.status === 'sent' ? 201 : 202).json({data:delivery});
 }));
 
 app.get('/api/catalog/search', asyncRoute(async (req, res) => {
@@ -225,6 +250,12 @@ app.post('/api/auth/refresh', asyncRoute(async (req, res) => {
   res.json({user:publicUser(result.user), accessToken:result.accessToken, refreshToken:result.refreshToken.token, refreshExpiresAt:result.refreshToken.expiresAt});
 }));
 
+app.post('/api/auth/logout', asyncRoute(async (req, res) => {
+  requireBody(req.body, ['refreshToken']);
+  await revokeRefreshToken(req.body.refreshToken, req.context);
+  res.status(204).end();
+}));
+
 app.get('/api/me', requireAuth, asyncRoute(async (req, res) => {
   const result = await query(`select u.id, u.email, u.first_name, u.last_name, coalesce(tm.role, u.role) as role, tm.permissions from users u join tenant_memberships tm on tm.user_id = u.id and tm.tenant_id = $1 where u.id = $2`, [req.context.tenantId, req.user.sub]);
   if (!result.rowCount) throw new HttpError(404, 'Account was not found', 'user_not_found');
@@ -357,18 +388,39 @@ async function getCart(req) {
   return {id:cart.rows[0].id, currency:cart.rows[0].currency, items:items.rows.map(item => ({...item, unitPrice:Number(item.unit_price), total:Number(item.unit_price) * item.quantity})), subtotal};
 }
 
-async function calculateCheckout(context, cart, shippingAddress, shippingOptionId) {
+async function resolvePromotion(context, cart, couponCode, userId) {
+  if (!couponCode) return {amount:0,couponCode:null};
+  const result = await query(`select c.id as "couponId",c.code,c.max_redemptions as "maxRedemptions",c.redemptions,c.max_redemptions_per_user as "maxRedemptionsPerUser",c.starts_at as "startsAt",c.ends_at as "endsAt",p.id as "promotionId",p.discount_type as "discountType",p.discount_value as "discountValue",p.max_discount as "maxDiscount",p.minimum_subtotal as "minimumSubtotal",p.conditions,p.usage_limit as "usageLimit",p.usage_count as "usageCount" from coupon_codes c join promotion_rules p on p.id = c.promotion_id where c.tenant_id = $1 and (c.universe_id = $2 or c.universe_id is null) and upper(c.code) = upper($3) and c.status = 'active' and p.status = 'active' and (c.starts_at is null or c.starts_at <= now()) and (c.ends_at is null or c.ends_at > now()) and (p.starts_at is null or p.starts_at <= now()) and (p.ends_at is null or p.ends_at > now())`, [context.tenantId,context.universeId,String(couponCode).trim()]);
+  if (!result.rowCount) throw new HttpError(422, 'This promotion code is invalid or expired', 'invalid_promotion_code');
+  const promotion = result.rows[0];
+  if (promotion.maxRedemptions !== null && promotion.redemptions >= promotion.maxRedemptions) throw new HttpError(409, 'This promotion code has reached its redemption limit', 'promotion_exhausted');
+  if (promotion.usageLimit !== null && promotion.usageCount >= promotion.usageLimit) throw new HttpError(409, 'This promotion has reached its usage limit', 'promotion_exhausted');
+  if (userId) {
+    const used = await query(`select count(*)::int as count from coupon_redemptions where coupon_id = $1 and user_id = $2`, [promotion.couponId,userId]);
+    if (used.rows[0].count >= promotion.maxRedemptionsPerUser) throw new HttpError(409, 'This promotion code has already been used by this customer', 'promotion_customer_limit');
+  }
+  const conditions = promotion.conditions || {};
+  if (Array.isArray(conditions.productIds) && conditions.productIds.length && !cart.items.some(item => conditions.productIds.includes(item.product_id))) throw new HttpError(422, 'This promotion does not apply to the items in your cart', 'promotion_not_applicable');
+  if (cart.subtotal < Number(promotion.minimumSubtotal)) throw new HttpError(422, `This promotion requires a minimum subtotal of ${promotion.minimumSubtotal}`, 'promotion_minimum_not_met');
+  let amount = promotion.discountType === 'percentage' ? cart.subtotal * Number(promotion.discountValue) / 100 : promotion.discountType === 'fixed' ? Number(promotion.discountValue) : 0;
+  if (promotion.maxDiscount !== null) amount = Math.min(amount, Number(promotion.maxDiscount));
+  return {amount, couponId:promotion.couponId, promotionId:promotion.promotionId, code:promotion.code, discountType:promotion.discountType, discountValue:Number(promotion.discountValue)};
+}
+
+async function calculateCheckout(context, cart, shippingAddress, shippingOptionId, couponCode, userId) {
   const policy = await resolveConfiguration(context, 'checkout', 'pricing', manifestConfiguration('checkout', 'pricing', {}));
+  const promotion = await resolvePromotion(context, cart, couponCode, userId);
   const shippingConnector = await resolveConnector(context, policy.shippingServiceType || 'logistics');
   const shipping = await executeConnector({connector:shippingConnector,operation:'getQuotes',context,payload:{cart,items:cart.items,subtotal:cart.subtotal,shippingAddress}});
   const quotes = Array.isArray(shipping.quotes) ? shipping.quotes : [];
   const selectedShipping = quotes.find(quote => quote.id === shippingOptionId) || quotes[0];
   if (!selectedShipping) throw new HttpError(422, 'No delivery option is available for this address', 'shipping_unavailable');
   const taxConnector = await resolveConnector(context, policy.taxServiceType || 'tax');
-  const tax = await executeConnector({connector:taxConnector,operation:'calculateTax',context,payload:{cart,items:cart.items,subtotal:cart.subtotal,shipping:Number(selectedShipping.amount || 0),shippingAddress}});
-  const shippingAmount = Number(selectedShipping.amount || 0);
+  const taxableSubtotal = Math.max(0, cart.subtotal - promotion.amount);
+  const tax = await executeConnector({connector:taxConnector,operation:'calculateTax',context,payload:{cart,items:cart.items,subtotal:taxableSubtotal,shipping:Number(selectedShipping.amount || 0),shippingAddress}});
+  const shippingAmount = promotion.discountType === 'free_shipping' ? 0 : Number(selectedShipping.amount || 0);
   const taxAmount = Number(tax.amount || 0);
-  return {subtotal:cart.subtotal,shipping:shippingAmount,tax:taxAmount,total:cart.subtotal + shippingAmount + taxAmount,currency:context.currency,shippingOption:selectedShipping,taxDetails:tax,connectors:{shipping:shippingConnector.connector_key,tax:taxConnector.connector_key}};
+  return {subtotal:cart.subtotal,discount:promotion,shipping:shippingAmount,tax:taxAmount,total:Math.max(0, cart.subtotal - promotion.amount) + shippingAmount + taxAmount,currency:context.currency,shippingOption:selectedShipping,taxDetails:tax,connectors:{shipping:shippingConnector.connector_key,tax:taxConnector.connector_key}};
 }
 
 app.get('/api/cart', requireAuth, asyncRoute(async (req, res) => res.json({data:await getCart(req)})));
@@ -411,7 +463,7 @@ app.post('/api/checkout/quote', requireAuth, asyncRoute(async (req, res) => {
   requireBody(req.body, ['shippingAddress']);
   const cart = await getCart(req);
   if (!cart.items.length) throw new HttpError(400, 'Your cart is empty', 'empty_cart');
-  res.json({data:await calculateCheckout(req.context, cart, req.body.shippingAddress, req.body.shippingOptionId)});
+  res.json({data:await calculateCheckout(req.context, cart, req.body.shippingAddress, req.body.shippingOptionId, req.body.couponCode, req.user.sub)});
 }));
 
 app.post('/api/orders', requireAuth, asyncRoute(async (req, res) => {
@@ -422,7 +474,7 @@ app.post('/api/orders', requireAuth, asyncRoute(async (req, res) => {
   if (existing.rowCount && existing.rows[0].response_body) return res.status(existing.rows[0].response_status).json(existing.rows[0].response_body);
   const pricingCart = await getCart(req);
   if (!pricingCart.items.length) throw new HttpError(400, 'Your cart is empty', 'empty_cart');
-  const checkout = await calculateCheckout(req.context, pricingCart, req.body.shippingAddress, req.body.shippingOptionId);
+  const checkout = await calculateCheckout(req.context, pricingCart, req.body.shippingAddress, req.body.shippingOptionId, req.body.couponCode, req.user.sub);
   const order = await withTenant(req.context.tenantId, async client => {
     const cart = await client.query(`select c.id from carts c where c.tenant_id = $1 and c.universe_id = $2 and c.user_id = $3 and c.status = 'active' for update`, [req.context.tenantId, req.context.universeId, req.user.sub]);
     if (!cart.rowCount) throw new HttpError(400, 'Your cart is empty', 'empty_cart');
@@ -435,10 +487,19 @@ app.post('/api/orders', requireAuth, asyncRoute(async (req, res) => {
     const subtotal = items.rows.reduce((sum, item) => sum + Number(item.unit_price) * item.quantity, 0);
      const shipping = checkout.shipping;
      const tax = checkout.tax;
-     const total = subtotal + shipping + tax;
+     const discount = Number(checkout.discount?.amount || 0);
+     const total = Math.max(0, subtotal - discount) + shipping + tax;
     const orderNumber = `MKT-${new Date().toISOString().slice(0,10).replaceAll('-','')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
      const inserted = await client.query(`insert into orders (tenant_id, universe_id, user_id, order_number, currency, subtotal, tax, shipping, total, shipping_address, billing_address, metadata) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id, order_number, status, currency, subtotal, tax, shipping, total, created_at`, [req.context.tenantId, req.context.universeId, req.user.sub, orderNumber, req.context.currency, subtotal, tax, shipping, total, req.body.shippingAddress, req.body.billingAddress || null, {checkout}]);
-    const created = inserted.rows[0];
+     const created = inserted.rows[0];
+     if (checkout.discount?.couponId) {
+       const coupon = await client.query(`select id,promotion_id as "promotionId",max_redemptions as "maxRedemptions",redemptions,max_redemptions_per_user as "maxRedemptionsPerUser" from coupon_codes where id = $1 and status = 'active' for update`, [checkout.discount.couponId]);
+       const used = await client.query(`select count(*)::int as count from coupon_redemptions where coupon_id = $1 and user_id = $2`, [checkout.discount.couponId,req.user.sub]);
+       if (!coupon.rowCount || (coupon.rows[0].maxRedemptions !== null && coupon.rows[0].redemptions >= coupon.rows[0].maxRedemptions) || used.rows[0].count >= coupon.rows[0].maxRedemptionsPerUser) throw new HttpError(409, 'This promotion is no longer available', 'promotion_unavailable');
+       await client.query(`insert into coupon_redemptions (tenant_id,universe_id,coupon_id,promotion_id,user_id,order_id,discount_amount) values ($1,$2,$3,$4,$5,$6,$7)`, [req.context.tenantId,req.context.universeId,coupon.rows[0].id,coupon.rows[0].promotionId,req.user.sub,created.id,discount]);
+       await client.query(`update coupon_codes set redemptions = redemptions + 1 where id = $1`, [coupon.rows[0].id]);
+       await client.query(`update promotion_rules set usage_count = usage_count + 1 where id = $1`, [coupon.rows[0].promotionId]);
+     }
     for (const item of items.rows) {
       await client.query(`insert into order_items (order_id,product_id,variant_id,offer_id,seller_id,sku,title,quantity,unit_price,total,snapshot) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, [created.id, item.product_id, item.variant_id, item.offer_id, item.seller_id, item.sku, item.title, item.quantity, item.unit_price, Number(item.unit_price) * item.quantity, {media:item.media,attributes:item.attributes,variantId:item.variant_id,offerId:item.offer_id}]);
       await client.query(`update inventory_items set available = available - $1, reserved = reserved + $1, version = version + 1 where tenant_id = $2 and product_id = $3 and location_code = 'default'`, [item.quantity, req.context.tenantId, item.product_id]);
@@ -579,6 +640,28 @@ app.post('/api/payments/intents/:id/refund', requireAuth, asyncRoute(async (req,
     return inserted.rows[0];
   });
   res.status(status === 'succeeded' ? 201 : 202).json({data:result});
+}));
+
+app.get('/api/disputes', requireAuth, asyncRoute(async (req, res) => {
+  const result = await query(`select id,order_id as "orderId",dispute_type as "disputeType",reason,amount,currency,status,evidence,provider_reference as "providerReference",created_at as "createdAt",updated_at as "updatedAt" from order_disputes where tenant_id = $1 and universe_id = $2 and user_id = $3 order by created_at desc`, [req.context.tenantId,req.context.universeId,req.user.sub]);
+  res.json({data:result.rows.map(dispute => ({...dispute,amount:Number(dispute.amount)}))});
+}));
+
+app.post('/api/orders/:id/disputes', requireAuth, asyncRoute(async (req, res) => {
+  requireBody(req.body, ['disputeType','reason']);
+  if (!['chargeback','not_received','not_as_described','duplicate','fraud','other'].includes(req.body.disputeType)) throw new HttpError(400, 'Invalid dispute type', 'invalid_dispute_type');
+  const order = await query(`select id,total,currency from orders where id = $1 and tenant_id = $2 and universe_id = $3 and user_id = $4 and status <> 'cancelled'`, [req.params.id,req.context.tenantId,req.context.universeId,req.user.sub]);
+  if (!order.rowCount) throw new HttpError(404, 'Order was not found', 'order_not_found');
+  const amount = req.body.amount === undefined ? Number(order.rows[0].total) : Number(req.body.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > Number(order.rows[0].total)) throw new HttpError(400, 'Dispute amount is invalid', 'invalid_dispute_amount');
+  const result = await query(`insert into order_disputes (tenant_id,universe_id,order_id,user_id,dispute_type,reason,amount,currency,evidence,provider_reference) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id,order_id as "orderId",dispute_type as "disputeType",reason,amount,currency,status,evidence,created_at as "createdAt"`, [req.context.tenantId,req.context.universeId,req.params.id,req.user.sub,req.body.disputeType,req.body.reason,amount,order.rows[0].currency,req.body.evidence || {},req.body.providerReference || null]);
+  await query(`insert into outbox_events (tenant_id,universe_id,event_type,aggregate_type,aggregate_id,payload) values ($1,$2,'order.dispute_opened','order_dispute',$3,$4)`, [req.context.tenantId,req.context.universeId,result.rows[0].id,{disputeId:result.rows[0].id,orderId:req.params.id}]);
+  res.status(201).json({data:{...result.rows[0],amount:Number(result.rows[0].amount)}});
+}));
+
+app.get('/api/seller/orders', requireAuth, requireRole('seller','admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select o.id,o.order_number as "orderNumber",o.status,o.currency,o.created_at as "createdAt",sum(oi.total) as total,sum(oi.quantity)::int as quantity from orders o join order_items oi on oi.order_id = o.id where o.tenant_id = $1 and o.universe_id = $2 and ($3 in ('admin','owner') or oi.seller_id = (select id from seller_profiles where tenant_id = $1 and user_id = $4)) group by o.id order by o.created_at desc limit 100`, [req.context.tenantId,req.context.universeId,req.user.role,req.user.sub]);
+  res.json({data:result.rows.map(order => ({...order,total:Number(order.total),quantity:Number(order.quantity)}))});
 }));
 
 app.get('/api/registry/entity-types', requireAuth, asyncRoute(async (req, res) => {
@@ -725,6 +808,19 @@ app.post('/api/admin/privacy/requests/:id/transition', requireAuth, requireRole(
 app.get('/api/admin/fraud-reviews', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
   const result = await query(`select id,order_id as "orderId",user_id as "userId",score,status,provider_reference as "providerReference",reasons,metadata,created_at as "createdAt" from fraud_reviews where tenant_id = $1 and universe_id = $2 and status in ('pending','review') order by created_at desc limit 200`, [req.context.tenantId,req.context.universeId]);
   res.json({data:result.rows});
+}));
+
+app.get('/api/admin/disputes', requireAuth, requireRole('admin','owner','support'), asyncRoute(async (req, res) => {
+  const result = await query(`select d.id,d.order_id as "orderId",d.user_id as "userId",d.dispute_type as "disputeType",d.reason,d.amount,d.currency,d.status,d.evidence,d.provider_reference as "providerReference",d.created_at as "createdAt" from order_disputes d where d.tenant_id = $1 and d.universe_id = $2 and ($3 is null or d.status = $3) order by d.created_at desc limit 200`, [req.context.tenantId,req.context.universeId,req.query.status || null]);
+  res.json({data:result.rows.map(dispute => ({...dispute,amount:Number(dispute.amount)}))});
+}));
+
+app.post('/api/admin/disputes/:id/transition', requireAuth, requireRole('admin','owner','support'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['status']);
+  if (!['in_review','accepted','rejected','won','lost','resolved'].includes(req.body.status)) throw new HttpError(400, 'Invalid dispute status', 'invalid_dispute_status');
+  const result = await query(`update order_disputes set status = $1,evidence = evidence || $2::jsonb,updated_at = now() where id = $3 and tenant_id = $4 returning id,order_id as "orderId",dispute_type as "disputeType",amount,currency,status,evidence,updated_at as "updatedAt"`, [req.body.status,JSON.stringify({reviewedBy:req.user.sub,reviewedAt:new Date().toISOString(),resolution:req.body.resolution || null}),req.params.id,req.context.tenantId]);
+  if (!result.rowCount) throw new HttpError(404, 'Dispute was not found', 'dispute_not_found');
+  res.json({data:{...result.rows[0],amount:Number(result.rows[0].amount)}});
 }));
 
 app.post('/api/admin/fraud-reviews/:id/transition', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
@@ -905,6 +1001,25 @@ app.put('/api/admin/ads/campaigns/:key', requireAuth, requireRole('admin','owner
   requireBody(req.body, ['name']);
   const result = await query(`insert into advertising_campaigns (tenant_id,universe_id,campaign_key,name,status,budget,daily_budget,bid,currency,targeting,product_ids,starts_at,ends_at,created_by) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) on conflict (tenant_id,universe_id,campaign_key) do update set name = excluded.name,status = excluded.status,budget = excluded.budget,daily_budget = excluded.daily_budget,bid = excluded.bid,currency = excluded.currency,targeting = excluded.targeting,product_ids = excluded.product_ids,starts_at = excluded.starts_at,ends_at = excluded.ends_at returning id,campaign_key as "campaignKey",name,status,budget,daily_budget as "dailyBudget",bid,currency,targeting,product_ids as "productIds",starts_at as "startsAt",ends_at as "endsAt"`, [req.context.tenantId,req.body.universeId || req.context.universeId,req.params.key,req.body.name,req.body.status || 'draft',Number(req.body.budget || 0),Number(req.body.dailyBudget || 0),Number(req.body.bid || 0),req.body.currency || req.context.currency,req.body.targeting || {},JSON.stringify(req.body.productIds || []),req.body.startsAt || null,req.body.endsAt || null,req.user.sub]);
   res.json({data:result.rows[0]});
+}));
+
+app.get('/api/admin/promotions', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select p.id,p.rule_key as "ruleKey",p.name,p.universe_id as "universeId",p.status,p.discount_type as "discountType",p.discount_value as "discountValue",p.max_discount as "maxDiscount",p.minimum_subtotal as "minimumSubtotal",p.conditions,p.starts_at as "startsAt",p.ends_at as "endsAt",coalesce(json_agg(json_build_object('id',c.id,'code',c.code,'status',c.status,'redemptions',c.redemptions,'maxRedemptions',c.max_redemptions)) filter (where c.id is not null),'[]') as coupons from promotion_rules p left join coupon_codes c on c.promotion_id = p.id where p.tenant_id = $1 group by p.id order by p.created_at desc`, [req.context.tenantId]);
+  res.json({data:result.rows});
+}));
+
+app.put('/api/admin/promotions/:key', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['name','discountType']);
+  if (!['percentage','fixed','free_shipping'].includes(req.body.discountType)) throw new HttpError(400, 'Invalid discountType', 'invalid_discount_type');
+  const result = await query(`insert into promotion_rules (tenant_id,universe_id,rule_key,name,status,discount_type,discount_value,max_discount,minimum_subtotal,conditions,starts_at,ends_at,usage_limit,created_by) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) on conflict (tenant_id,universe_id,rule_key) do update set name = excluded.name,status = excluded.status,discount_type = excluded.discount_type,discount_value = excluded.discount_value,max_discount = excluded.max_discount,minimum_subtotal = excluded.minimum_subtotal,conditions = excluded.conditions,starts_at = excluded.starts_at,ends_at = excluded.ends_at,usage_limit = excluded.usage_limit returning id,rule_key as "ruleKey",name,status,discount_type as "discountType",discount_value as "discountValue",max_discount as "maxDiscount",minimum_subtotal as "minimumSubtotal",conditions,starts_at as "startsAt",ends_at as "endsAt",usage_limit as "usageLimit"`, [req.context.tenantId,req.body.universeId || req.context.universeId,req.params.key,req.body.name,req.body.status || 'draft',req.body.discountType,Number(req.body.discountValue || 0),req.body.maxDiscount === undefined ? null : Number(req.body.maxDiscount),Number(req.body.minimumSubtotal || 0),req.body.conditions || {},req.body.startsAt || null,req.body.endsAt || null,req.body.usageLimit === undefined ? null : Number(req.body.usageLimit),req.user.sub]);
+  res.json({data:result.rows[0]});
+}));
+
+app.post('/api/admin/promotions/:id/coupons', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['code']);
+  const result = await query(`insert into coupon_codes (tenant_id,universe_id,code,promotion_id,status,max_redemptions,max_redemptions_per_user,starts_at,ends_at) select $1,$2,upper($3),id,$4,$5,$6,$7,$8 from promotion_rules where id = $9 and tenant_id = $1 returning id,code,status,max_redemptions as "maxRedemptions",max_redemptions_per_user as "maxRedemptionsPerUser",starts_at as "startsAt",ends_at as "endsAt"`, [req.context.tenantId,req.body.universeId || req.context.universeId,req.body.code,req.body.status || 'active',req.body.maxRedemptions ?? null,Number(req.body.maxRedemptionsPerUser || 1),req.body.startsAt || null,req.body.endsAt || null,req.params.id]);
+  if (!result.rowCount) throw new HttpError(404, 'Promotion was not found', 'promotion_not_found');
+  res.status(201).json({data:result.rows[0]});
 }));
 
 app.post('/api/admin/feature-flags', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
