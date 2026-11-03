@@ -1,3 +1,6 @@
+import {config} from '../config.js';
+import {withProviderResilience} from '../resilience.js';
+
 function interpolate(value, payload) {
   if (typeof value === 'string') return value.replace(/\{([\w.-]+)\}/g, (_match, path) => path.split('.').reduce((current, key) => current?.[key], payload) ?? '');
   if (Array.isArray(value)) return value.map(item => interpolate(item, payload));
@@ -19,7 +22,8 @@ export async function execute({connector, context, payload}) {
     const secret = typeof connector.secret === 'object' ? connector.secret.apiKey || connector.secret.token || connector.secret.value : connector.secret;
     if (secret) headers[auth.header || 'authorization'] = `${auth.prefix ?? (auth.type === 'api_key' ? '' : 'Bearer ')}${secret}`;
   }
-  const response = await fetch(joinUrl(connector.config.baseUrl, definition.path), {method:definition.method || 'POST', headers, body:definition.method === 'GET' ? undefined : JSON.stringify(interpolate(definition.body || payload.request || payload, payload))});
+  const request = () => fetch(joinUrl(connector.config.baseUrl, definition.path), {method:definition.method || 'POST', headers, body:definition.method === 'GET' ? undefined : JSON.stringify(interpolate(definition.body || payload.request || payload, payload))});
+  const response = await withProviderResilience(`${connector.serviceType}:${connector.key}:${operation}`, request, {timeoutMs:connector.config.timeoutMs || config.providerTimeoutMs, retries:connector.config.retries ?? config.providerRetries, failureThreshold:config.providerFailureThreshold, resetMs:config.providerCircuitResetMs});
   const text = await response.text();
   let body;
   try { body = text ? JSON.parse(text) : null; } catch { body = {raw:text}; }

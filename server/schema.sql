@@ -317,6 +317,20 @@ create table if not exists order_items (
   snapshot jsonb not null default '{}'::jsonb
 );
 
+create table if not exists order_inventory_reservations (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  order_id uuid not null references orders(id) on delete cascade,
+  product_id uuid not null references products(id),
+  location_code text not null,
+  quantity integer not null check (quantity > 0),
+  status text not null default 'reserved' check (status in ('reserved','released','fulfilled')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (order_id, product_id, location_code)
+);
+create index if not exists order_inventory_reservations_status_idx on order_inventory_reservations (tenant_id, status, order_id);
+
 create table if not exists payment_intents (
   id uuid primary key default gen_random_uuid(),
   tenant_id text not null references tenants(id) on delete cascade,
@@ -380,6 +394,80 @@ create table if not exists refunds (
   updated_at timestamptz not null default now()
 );
 create index if not exists refunds_order_idx on refunds (tenant_id, universe_id, order_id, created_at desc);
+
+create table if not exists seller_ledger_entries (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  universe_id text not null,
+  seller_id uuid not null references seller_profiles(id) on delete cascade,
+  order_id uuid references orders(id) on delete set null,
+  entry_type text not null check (entry_type in ('sale','commission','refund','adjustment','payout')),
+  amount numeric(19,4) not null,
+  currency char(3) not null,
+  status text not null default 'posted' check (status in ('pending','posted','reversed')),
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+create index if not exists seller_ledger_lookup_idx on seller_ledger_entries (tenant_id, universe_id, seller_id, created_at desc);
+
+create table if not exists seller_payouts (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  universe_id text not null,
+  seller_id uuid not null references seller_profiles(id) on delete cascade,
+  amount numeric(19,4) not null check (amount > 0),
+  currency char(3) not null,
+  status text not null default 'requested' check (status in ('requested','processing','paid','failed','cancelled')),
+  provider_reference text,
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists seller_payouts_lookup_idx on seller_payouts (tenant_id, universe_id, seller_id, created_at desc);
+
+create table if not exists privacy_requests (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  user_id uuid not null references users(id) on delete cascade,
+  request_type text not null check (request_type in ('access','erasure','rectification')),
+  status text not null default 'requested' check (status in ('requested','processing','completed','rejected')),
+  result jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists privacy_requests_user_idx on privacy_requests (tenant_id, user_id, created_at desc);
+
+create table if not exists fraud_reviews (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  universe_id text not null,
+  order_id uuid not null references orders(id) on delete cascade,
+  user_id uuid not null references users(id),
+  score numeric(8,4),
+  status text not null default 'pending' check (status in ('pending','approved','blocked','review')),
+  provider_reference text,
+  reasons jsonb not null default '[]'::jsonb,
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (tenant_id, order_id)
+);
+
+create table if not exists notification_deliveries (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  user_id uuid references users(id) on delete set null,
+  event_type text not null,
+  channel text not null,
+  recipient text,
+  status text not null default 'queued' check (status in ('queued','sent','failed','cancelled')),
+  attempts integer not null default 0,
+  provider_reference text,
+  payload jsonb not null default '{}'::jsonb,
+  last_error text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
 
 create table if not exists payment_connectors (
   id uuid primary key default gen_random_uuid(),
@@ -910,4 +998,4 @@ create table if not exists resource_links (
 create index if not exists resource_links_from_idx on resource_links (tenant_id, universe_id, from_id, link_type);
 
 create or replace function set_updated_at() returns trigger language plpgsql as $$ begin new.updated_at = now(); return new; end $$;
-do $$ declare table_name text; begin foreach table_name in array array['tenants','products','carts','orders','payment_intents','payment_connectors','service_connectors','provider_secrets','runtime_config','entity_types','entity_records','workflow_definitions','module_definitions','value_accounts','data_planes','return_requests','exchange_requests','refunds','shipments','command_executions','resource_definitions','resource_records'] loop execute format('drop trigger if exists %I_updated_at on %I', table_name, table_name); execute format('create trigger %I_updated_at before update on %I for each row execute function set_updated_at()', table_name, table_name); end loop; end $$;
+do $$ declare table_name text; begin foreach table_name in array array['tenants','products','carts','orders','payment_intents','payment_connectors','service_connectors','provider_secrets','runtime_config','entity_types','entity_records','workflow_definitions','module_definitions','value_accounts','data_planes','return_requests','exchange_requests','refunds','shipments','command_executions','resource_definitions','resource_records','order_inventory_reservations','seller_payouts','privacy_requests','fraud_reviews','notification_deliveries'] loop execute format('drop trigger if exists %I_updated_at on %I', table_name, table_name); execute format('create trigger %I_updated_at before update on %I for each row execute function set_updated_at()', table_name, table_name); end loop; end $$;

@@ -218,6 +218,21 @@ app.get('/api/me/export', requireAuth, asyncRoute(async (req, res) => {
   res.json({data:{exportedAt:new Date().toISOString(),user:user.rows[0] || null,addresses:addresses.rows,orders:orders.rows,reviews:reviews.rows}});
 }));
 
+app.get('/api/privacy/requests', requireAuth, asyncRoute(async (req, res) => {
+  const result = await query(`select id,request_type as "requestType",status,result,created_at as "createdAt",updated_at as "updatedAt" from privacy_requests where tenant_id = $1 and user_id = $2 order by created_at desc`, [req.context.tenantId, req.user.sub]);
+  res.json({data:result.rows});
+}));
+
+app.post('/api/privacy/requests', requireAuth, asyncRoute(async (req, res) => {
+  requireBody(req.body, ['requestType']);
+  if (!['access','erasure','rectification'].includes(req.body.requestType)) throw new HttpError(400, 'requestType must be access, erasure, or rectification', 'invalid_privacy_request');
+  const existing = await query(`select id,status from privacy_requests where tenant_id = $1 and user_id = $2 and request_type = $3 and status in ('requested','processing')`, [req.context.tenantId, req.user.sub, req.body.requestType]);
+  if (existing.rowCount) return res.status(200).json({data:existing.rows[0]});
+  const result = await query(`insert into privacy_requests (tenant_id,user_id,request_type,result) values ($1,$2,$3,$4) returning id,request_type as "requestType",status,result,created_at as "createdAt"`, [req.context.tenantId, req.user.sub, req.body.requestType, req.body.requestType === 'access' ? {exportEndpoint:'/api/me/export'} : {}]);
+  await query(`insert into audit_events (tenant_id,actor_id,action,resource_type,resource_id,metadata) values ($1,$2,'privacy.requested','privacy_request',$3,$4)`, [req.context.tenantId, req.user.sub, result.rows[0].id, {requestType:req.body.requestType}]);
+  res.status(202).json({data:result.rows[0]});
+}));
+
 app.get('/api/addresses', requireAuth, asyncRoute(async (req, res) => {
   const result = await query(`select id, label, recipient, address, is_default as "isDefault" from addresses where tenant_id = $1 and user_id = $2 order by is_default desc, created_at desc`, [req.context.tenantId, req.user.sub]);
   res.json({data:result.rows});
@@ -404,9 +419,11 @@ app.post('/api/orders', requireAuth, asyncRoute(async (req, res) => {
     for (const item of items.rows) {
       await client.query(`insert into order_items (order_id,product_id,variant_id,offer_id,seller_id,sku,title,quantity,unit_price,total,snapshot) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, [created.id, item.product_id, item.variant_id, item.offer_id, item.seller_id, item.sku, item.title, item.quantity, item.unit_price, Number(item.unit_price) * item.quantity, {media:item.media,attributes:item.attributes,variantId:item.variant_id,offerId:item.offer_id}]);
       await client.query(`update inventory_items set available = available - $1, reserved = reserved + $1, version = version + 1 where tenant_id = $2 and product_id = $3 and location_code = 'default'`, [item.quantity, req.context.tenantId, item.product_id]);
+      await client.query(`insert into order_inventory_reservations (tenant_id,order_id,product_id,location_code,quantity) values ($1,$2,$3,'default',$4)`, [req.context.tenantId, created.id, item.product_id, item.quantity]);
     }
     await client.query(`update carts set status = 'converted', updated_at = now() where id = $1`, [cart.rows[0].id]);
-    await client.query(`insert into outbox_events (tenant_id, universe_id, event_type, aggregate_type, aggregate_id, payload) values ($1,$2,'order.created','order',$3,$4)`, [req.context.tenantId, req.context.universeId, created.id, {orderId:created.id, orderNumber:created.order_number}]);
+     await client.query(`insert into outbox_events (tenant_id, universe_id, event_type, aggregate_type, aggregate_id, payload) values ($1,$2,'order.created','order',$3,$4)`, [req.context.tenantId, req.context.universeId, created.id, {orderId:created.id, orderNumber:created.order_number}]);
+     await client.query(`insert into fraud_reviews (tenant_id,universe_id,order_id,user_id,status,metadata) values ($1,$2,$3,$4,'pending',$5) on conflict (tenant_id,order_id) do nothing`, [req.context.tenantId,req.context.universeId,created.id,req.user.sub,{source:'platform',createdBy:'checkout'}]);
     return created;
   });
   const body = {data:order};
@@ -433,6 +450,8 @@ app.post('/api/orders/:id/shipments', requireAuth, asyncRoute(async (req, res) =
   const provider = await executeConnector({connector,operation:'createShipment',context:req.context,payload:{order:order.rows[0],items:items.rows,request:req.body}});
   const shipment = await withTenant(req.context.tenantId, async client => {
     const inserted = await client.query(`insert into shipments (tenant_id,order_id,carrier,tracking_number,status,events) values ($1,$2,$3,$4,$5,$6) returning id,carrier,tracking_number as "trackingNumber",status,events,created_at as "createdAt",updated_at as "updatedAt"`, [req.context.tenantId, req.params.id, provider.carrier || null, provider.trackingNumber || null, provider.status || 'label_created', JSON.stringify([{type:'label_created',at:new Date().toISOString()}])]);
+    const reservations = await client.query(`update order_inventory_reservations set status = 'fulfilled', updated_at = now() where tenant_id = $1 and order_id = $2 and status = 'reserved' returning product_id as "productId",location_code as "locationCode",quantity`, [req.context.tenantId, req.params.id]);
+    for (const reservation of reservations.rows) await client.query(`update inventory_items set reserved = greatest(0,reserved - $1), version = version + 1, updated_at = now() where tenant_id = $2 and product_id = $3 and location_code = $4`, [reservation.quantity, req.context.tenantId, reservation.productId, reservation.locationCode]);
     await client.query(`update orders set status = 'processing' where id = $1 and status = 'paid'`, [req.params.id]);
     await client.query(`insert into outbox_events (tenant_id,universe_id,event_type,aggregate_type,aggregate_id,payload) values ($1,$2,'shipment.created','shipment',$3,$4)`, [req.context.tenantId, req.context.universeId, inserted.rows[0].id, {shipmentId:inserted.rows[0].id,orderId:req.params.id}]);
     return inserted.rows[0];
@@ -440,10 +459,19 @@ app.post('/api/orders/:id/shipments', requireAuth, asyncRoute(async (req, res) =
   res.status(201).json({data:shipment,connector:connector.connector_key});
 }));
 app.post('/api/orders/:id/cancel', requireAuth, asyncRoute(async (req, res) => {
-  const result = await query(`update orders set status = 'cancelled', updated_at = now() where id = $1 and tenant_id = $2 and universe_id = $3 and user_id = $4 and status in ('pending_payment','paid','processing') returning id, order_number as "orderNumber", status`, [req.params.id, req.context.tenantId, req.context.universeId, req.user.sub]);
-  if (!result.rowCount) throw new HttpError(409, 'This order cannot be cancelled', 'order_not_cancellable');
-  await query(`insert into outbox_events (tenant_id, universe_id, event_type, aggregate_type, aggregate_id, payload) values ($1,$2,'order.cancel_requested','order',$3,$4)`, [req.context.tenantId, req.context.universeId, req.params.id, {orderId:req.params.id}]);
-  res.json({data:result.rows[0]});
+  const result = await withTenant(req.context.tenantId, async client => {
+    const order = await client.query(`select id,order_number as "orderNumber",status from orders where id = $1 and tenant_id = $2 and universe_id = $3 and user_id = $4 for update`, [req.params.id, req.context.tenantId, req.context.universeId, req.user.sub]);
+    if (!order.rowCount || !['pending_payment','paid','processing'].includes(order.rows[0].status)) throw new HttpError(409, 'This order cannot be cancelled', 'order_not_cancellable');
+    const reservations = await client.query(`select product_id as "productId",location_code as "locationCode",quantity from order_inventory_reservations where tenant_id = $1 and order_id = $2 and status = 'reserved' for update`, [req.context.tenantId, req.params.id]);
+    for (const reservation of reservations.rows) {
+      await client.query(`update inventory_items set available = available + $1, reserved = greatest(0,reserved - $1), version = version + 1, updated_at = now() where tenant_id = $2 and product_id = $3 and location_code = $4`, [reservation.quantity, req.context.tenantId, reservation.productId, reservation.locationCode]);
+    }
+    await client.query(`update order_inventory_reservations set status = 'released', updated_at = now() where tenant_id = $1 and order_id = $2 and status = 'reserved'`, [req.context.tenantId, req.params.id]);
+    const changed = await client.query(`update orders set status = 'cancelled', updated_at = now() where id = $1 returning id,order_number as "orderNumber",status`, [req.params.id]);
+    await client.query(`insert into outbox_events (tenant_id, universe_id, event_type, aggregate_type, aggregate_id, payload) values ($1,$2,'order.cancelled','order',$3,$4)`, [req.context.tenantId, req.context.universeId, req.params.id, {orderId:req.params.id,releasedQuantity:reservations.rows.reduce((total,row) => total + Number(row.quantity), 0)}]);
+    return changed.rows[0];
+  });
+  res.json({data:result});
 }));
 
 app.post('/api/orders/:id/returns', requireAuth, asyncRoute(async (req, res) => {
@@ -494,11 +522,40 @@ app.post('/api/payments/intents/:id/confirm', requireAuth, asyncRoute(async (req
   const updated = await withTenant(req.context.tenantId, async client => {
     const changed = await client.query(`update payment_intents set status = $1,provider_reference = $2,metadata = metadata || $3::jsonb,updated_at = now() where id = $4 and status = 'requires_payment_method' returning id,order_id as "orderId",provider,provider_intent_id as "providerIntentId",provider_reference as "providerReference",amount,currency,status,metadata,created_at as "createdAt"`, [paymentResult.status, paymentResult.providerReference || null, JSON.stringify(paymentResult.metadata || {}), req.params.id]);
     if (!changed.rowCount) throw new HttpError(409, 'Payment intent was changed by another request', 'payment_version_conflict');
-    if (paymentResult.status === 'succeeded') await client.query(`update orders set status = 'paid',payment_status = 'succeeded',payment_reference = $1,updated_at = now() where id = $2 and status = 'pending_payment'`, [paymentResult.providerReference || null, intent.rows[0].orderId]);
+     if (paymentResult.status === 'succeeded') {
+       await client.query(`update orders set status = 'paid',payment_status = 'succeeded',payment_reference = $1,updated_at = now() where id = $2 and status = 'pending_payment'`, [paymentResult.providerReference || null, intent.rows[0].orderId]);
+       const sellerItems = await client.query(`select seller_id as "sellerId",sum(total) as total from order_items where order_id = $1 and seller_id is not null group by seller_id`, [intent.rows[0].orderId]);
+       for (const item of sellerItems.rows) {
+         const gross = Number(item.total);
+         const commission = Number((gross * 0.15).toFixed(4));
+         await client.query(`insert into seller_ledger_entries (tenant_id,universe_id,seller_id,order_id,entry_type,amount,currency,metadata) values ($1,$2,$3,$4,'sale',$5,$6,$7),($1,$2,$3,$4,'commission',$8,$6,$9)`, [req.context.tenantId, req.context.universeId, item.sellerId, intent.rows[0].orderId, gross - commission, intent.rows[0].currency, {gross,commission}, -commission, {rate:0.15}]);
+       }
+     }
     await client.query(`insert into outbox_events (tenant_id,universe_id,event_type,aggregate_type,aggregate_id,payload) values ($1,$2,'payment.authorized','payment_intent',$3,$4)`, [req.context.tenantId, req.context.universeId, req.params.id, {paymentIntentId:req.params.id,orderId:intent.rows[0].orderId,status:paymentResult.status}]);
     return changed.rows[0];
   });
   res.json({data:updated});
+}));
+
+app.post('/api/payments/intents/:id/refund', requireAuth, asyncRoute(async (req, res) => {
+  const intent = await query(`select pi.id,pi.order_id as "orderId",pi.provider_intent_id as "providerIntentId",pi.provider_connector_id as "providerConnectorId",pi.amount,pi.currency,pi.status,pi.provider,sc.connector_key as "connectorKey",sc.adapter_module as "adapterModule",sc.config,sc.capabilities,sc.secret_ref as "secretRef",o.status as "orderStatus" from payment_intents pi join orders o on o.id = pi.order_id left join service_connectors sc on sc.id = pi.provider_connector_id where pi.id = $1 and pi.tenant_id = $2 and pi.user_id = $3`, [req.params.id, req.context.tenantId, req.user.sub]);
+  if (!intent.rowCount) throw new HttpError(404, 'Payment intent was not found', 'payment_intent_not_found');
+  const payment = intent.rows[0];
+  if (payment.status !== 'succeeded') throw new HttpError(409, 'Only a succeeded payment can be refunded', 'payment_not_refundable');
+  const prior = await query(`select coalesce(sum(amount),0) as amount from refunds where tenant_id = $1 and payment_intent_id = $2 and status in ('requested','processing','succeeded')`, [req.context.tenantId, req.params.id]);
+  const remaining = Number(payment.amount) - Number(prior.rows[0].amount);
+  const amount = req.body.amount === undefined ? remaining : Number(req.body.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > remaining) throw new HttpError(400, 'Refund amount exceeds the remaining refundable balance', 'invalid_refund_amount');
+  const provider = await executeConnector({connector:{id:payment.providerConnectorId,connector_key:payment.connectorKey,service_type:'payment',adapter_module:payment.adapterModule,config:payment.config,capabilities:payment.capabilities,secret_ref:payment.secretRef}, operation:'refund', context:req.context, payload:{paymentIntent:payment,amount,currency:payment.currency,request:req.body}});
+  const status = provider.status || 'succeeded';
+  if (!['requested','processing','succeeded','failed'].includes(status)) throw new HttpError(502, 'Payment provider returned an invalid refund status', 'invalid_provider_response');
+  const result = await withTenant(req.context.tenantId, async client => {
+    const inserted = await client.query(`insert into refunds (tenant_id,universe_id,order_id,payment_intent_id,user_id,amount,currency,status,provider_reference,reason,metadata) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id,order_id as "orderId",amount,currency,status,provider_reference as "providerReference",reason,created_at as "createdAt"`, [req.context.tenantId,req.context.universeId,payment.orderId,req.params.id,req.user.sub,amount,payment.currency,status,provider.providerReference || null,req.body.reason || null,provider.metadata || {}]);
+    if (status === 'succeeded' && amount >= remaining) await client.query(`update orders set status = 'refunded',payment_status = 'refunded',updated_at = now() where id = $1 and tenant_id = $2 and status in ('paid','processing','shipped','delivered')`, [payment.orderId, req.context.tenantId]);
+    await client.query(`insert into outbox_events (tenant_id,universe_id,event_type,aggregate_type,aggregate_id,payload) values ($1,$2,'payment.refunded','refund',$3,$4)`, [req.context.tenantId,req.context.universeId,inserted.rows[0].id,{refundId:inserted.rows[0].id,orderId:payment.orderId,paymentIntentId:req.params.id,status}]);
+    return inserted.rows[0];
+  });
+  res.status(status === 'succeeded' ? 201 : 202).json({data:result});
 }));
 
 app.get('/api/registry/entity-types', requireAuth, asyncRoute(async (req, res) => {
@@ -571,6 +628,43 @@ app.post('/api/seller/onboarding', requireAuth, asyncRoute(async (req, res) => {
   res.status(201).json({data:result.rows[0]});
 }));
 
+app.post('/api/seller/inventory', requireAuth, requireRole('seller','admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['productId','quantity']);
+  const locationCode = req.body.locationCode || 'default';
+  const quantity = Number(req.body.quantity);
+  if (!Number.isInteger(quantity) || quantity < 0) throw new HttpError(400, 'quantity must be a non-negative integer', 'invalid_inventory_quantity');
+  const ownership = await query(`select p.id from products p where p.id = $1 and p.tenant_id = $2 and p.universe_id = $3 and ($4 in ('admin','owner') or p.seller_id = (select id from seller_profiles where user_id = $5 and tenant_id = $2))`, [req.body.productId,req.context.tenantId,req.context.universeId,req.user.role,req.user.sub]);
+  if (!ownership.rowCount) throw new HttpError(404, 'Product was not found for this seller', 'product_not_found');
+  const result = await query(`insert into inventory_items (tenant_id,product_id,location_code,available,reorder_point) values ($1,$2,$3,$4,$5) on conflict (tenant_id,product_id,location_code) do update set available = excluded.available,reorder_point = excluded.reorder_point,version = inventory_items.version + 1,updated_at = now() returning product_id as "productId",location_code as "locationCode",available,reserved,reorder_point as "reorderPoint",version,updated_at as "updatedAt"`, [req.context.tenantId,req.body.productId,locationCode,quantity,Number(req.body.reorderPoint || 0)]);
+  res.json({data:{...result.rows[0],available:Number(result.rows[0].available),reserved:Number(result.rows[0].reserved),reorderPoint:Number(result.rows[0].reorderPoint)}});
+}));
+
+app.get('/api/seller/settlements', requireAuth, requireRole('seller','admin','owner'), asyncRoute(async (req, res) => {
+  const seller = await query(`select id,display_name as "displayName",status from seller_profiles where tenant_id = $1 and ($2 in ('admin','owner') and id = $3 or user_id = $4)`, [req.context.tenantId,req.user.role,req.query.sellerId || null,req.user.sub]);
+  if (!seller.rowCount) throw new HttpError(404, 'Seller profile was not found', 'seller_not_found');
+  const sellerId = seller.rows[0].id;
+  const ledger = await query(`select coalesce(sum(amount) filter (where status = 'posted'),0) as balance,coalesce(sum(amount) filter (where entry_type = 'sale' and status = 'posted'),0) as sales,coalesce(sum(-amount) filter (where entry_type = 'commission' and status = 'posted'),0) as commissions from seller_ledger_entries where tenant_id = $1 and universe_id = $2 and seller_id = $3`, [req.context.tenantId,req.context.universeId,sellerId]);
+  const payouts = await query(`select id,amount,currency,status,provider_reference as "providerReference",created_at as "createdAt" from seller_payouts where tenant_id = $1 and universe_id = $2 and seller_id = $3 order by created_at desc limit 50`, [req.context.tenantId,req.context.universeId,sellerId]);
+  res.json({data:{seller:seller.rows[0],summary:{balance:Number(ledger.rows[0].balance),sales:Number(ledger.rows[0].sales),commissions:Number(ledger.rows[0].commissions)},payouts:payouts.rows.map(payout => ({...payout,amount:Number(payout.amount)}))}});
+}));
+
+app.post('/api/seller/payouts', requireAuth, requireRole('seller'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['amount']);
+  const requested = Number(req.body.amount);
+  if (!Number.isFinite(requested) || requested <= 0) throw new HttpError(400, 'Payout amount must be greater than zero', 'invalid_payout_amount');
+  const payout = await withTenant(req.context.tenantId, async client => {
+    const seller = await client.query(`select id from seller_profiles where tenant_id = $1 and user_id = $2 and status = 'approved' for update`, [req.context.tenantId,req.user.sub]);
+    if (!seller.rowCount) throw new HttpError(409, 'Seller approval is required before requesting a payout', 'seller_not_approved');
+    const balance = await client.query(`select coalesce(sum(amount),0) as balance from seller_ledger_entries where tenant_id = $1 and universe_id = $2 and seller_id = $3 and status = 'posted'`, [req.context.tenantId,req.context.universeId,seller.rows[0].id]);
+    if (requested > Number(balance.rows[0].balance)) throw new HttpError(409, 'Payout amount exceeds the available seller balance', 'insufficient_seller_balance');
+    const inserted = await client.query(`insert into seller_payouts (tenant_id,universe_id,seller_id,amount,currency,metadata) values ($1,$2,$3,$4,$5,$6) returning id,amount,currency,status,created_at as "createdAt"`, [req.context.tenantId,req.context.universeId,seller.rows[0].id,requested,req.context.currency,{requestedBy:req.user.sub}]);
+    await client.query(`insert into seller_ledger_entries (tenant_id,universe_id,seller_id,entry_type,amount,currency,metadata) values ($1,$2,$3,'payout',$4,$5,$6)`, [req.context.tenantId,req.context.universeId,seller.rows[0].id,-requested,req.context.currency,{payoutId:inserted.rows[0].id}]);
+    await client.query(`insert into outbox_events (tenant_id,universe_id,event_type,aggregate_type,aggregate_id,payload) values ($1,$2,'seller.payout_requested','seller_payout',$3,$4)`, [req.context.tenantId,req.context.universeId,inserted.rows[0].id,{payoutId:inserted.rows[0].id,sellerId:seller.rows[0].id,amount:requested}]);
+    return inserted.rows[0];
+  });
+  res.status(202).json({data:{...payout,amount:Number(payout.amount)}});
+}));
+
 app.get('/api/admin/feature-flags', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
   const result = await query(`select key,enabled,config,effective_from as "effectiveFrom",effective_until as "effectiveUntil" from feature_flags where tenant_id = $1 and (universe_id = $2 or universe_id is null) order by key`, [req.context.tenantId, req.context.universeId]);
   res.json({data:result.rows});
@@ -580,6 +674,43 @@ app.get('/api/admin/audit-events', requireAuth, requireRole('admin','owner'), as
   const {page,pageSize,offset} = pageParams(req.query, {page:1,pageSize:50,maxPageSize:200});
   const result = await query(`select id,actor_id as "actorId",action,resource_type as "resourceType",resource_id as "resourceId",metadata,created_at as "createdAt" from audit_events where tenant_id = $1 order by created_at desc limit $2 offset $3`, [req.context.tenantId,pageSize,offset]);
   res.json({data:result.rows,pagination:{page,pageSize}});
+}));
+
+app.get('/api/admin/privacy/requests', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const {page,pageSize,offset} = pageParams(req.query, {page:1,pageSize:50,maxPageSize:200});
+  const result = await query(`select pr.id,pr.user_id as "userId",u.email,pr.request_type as "requestType",pr.status,pr.result,pr.created_at as "createdAt",pr.updated_at as "updatedAt" from privacy_requests pr join users u on u.id = pr.user_id where pr.tenant_id = $1 order by pr.created_at desc limit $2 offset $3`, [req.context.tenantId,pageSize,offset]);
+  res.json({data:result.rows,pagination:{page,pageSize}});
+}));
+
+app.post('/api/admin/privacy/requests/:id/transition', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['status']);
+  if (!['processing','completed','rejected'].includes(req.body.status)) throw new HttpError(400, 'Invalid privacy request status', 'invalid_privacy_status');
+  const result = await withTenant(req.context.tenantId, async client => {
+    const request = await client.query(`select id,user_id as "userId",request_type as "requestType",status from privacy_requests where id = $1 and tenant_id = $2 for update`, [req.params.id,req.context.tenantId]);
+    if (!request.rowCount) throw new HttpError(404, 'Privacy request was not found', 'privacy_request_not_found');
+    if (req.body.status === 'completed' && request.rows[0].requestType === 'erasure') {
+      await client.query(`update users set email = ('deleted+' || id::text || '@privacy.invalid')::citext,first_name = null,last_name = null,password_hash = $1,status = 'deleted',metadata = metadata || $2::jsonb,updated_at = now() where id = $3`, [crypto.randomBytes(32).toString('hex'), JSON.stringify({privacyErasedAt:new Date().toISOString()}), request.rows[0].userId]);
+      await client.query(`delete from addresses where tenant_id = $1 and user_id = $2`, [req.context.tenantId,request.rows[0].userId]);
+      await client.query(`delete from refresh_tokens where tenant_id = $1 and user_id = $2`, [req.context.tenantId,request.rows[0].userId]);
+    }
+    const changed = await client.query(`update privacy_requests set status = $1,result = result || $2::jsonb,updated_at = now() where id = $3 returning id,request_type as "requestType",status,result,updated_at as "updatedAt"`, [req.body.status,JSON.stringify({processedBy:req.user.sub,processedAt:new Date().toISOString()}),req.params.id]);
+    return changed.rows[0];
+  });
+  res.json({data:result});
+}));
+
+app.get('/api/admin/fraud-reviews', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select id,order_id as "orderId",user_id as "userId",score,status,provider_reference as "providerReference",reasons,metadata,created_at as "createdAt" from fraud_reviews where tenant_id = $1 and universe_id = $2 and status in ('pending','review') order by created_at desc limit 200`, [req.context.tenantId,req.context.universeId]);
+  res.json({data:result.rows});
+}));
+
+app.post('/api/admin/fraud-reviews/:id/transition', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['status']);
+  if (!['approved','blocked','review'].includes(req.body.status)) throw new HttpError(400, 'Invalid fraud review status', 'invalid_fraud_status');
+  const result = await query(`update fraud_reviews set status = $1,metadata = metadata || $2::jsonb,updated_at = now() where id = $3 and tenant_id = $4 returning id,order_id as "orderId",status,score,reasons`, [req.body.status,JSON.stringify({reviewedBy:req.user.sub,reviewedAt:new Date().toISOString()}),req.params.id,req.context.tenantId]);
+  if (!result.rowCount) throw new HttpError(404, 'Fraud review was not found', 'fraud_review_not_found');
+  if (req.body.status === 'blocked') await query(`update orders set status = 'cancelled',metadata = metadata || $1::jsonb,updated_at = now() where id = $2 and tenant_id = $3 and status = 'pending_payment'`, [JSON.stringify({fraudBlocked:true}),result.rows[0].orderId,req.context.tenantId]);
+  res.json({data:result.rows[0]});
 }));
 
 app.get('/api/admin/connectors/:serviceType', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {

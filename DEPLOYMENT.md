@@ -24,6 +24,8 @@ The platform exposes Prometheus-compatible metrics at `/api/metrics`; set `METRI
 
 Catalog search is available at `/api/catalog/search?q=...` and uses a portal-configured search connector when available, with the PostgreSQL full-text/local catalog fallback otherwise. Recommendations use the same pattern at `/api/recommendations`. Authenticated clients can publish product and business telemetry through `/api/analytics/events`; these events are persisted and dispatched through the platform event/outbox pipeline.
 
+Operational commerce controls include payment refunds (`POST /api/payments/intents/:id/refund`), inventory reservation release on cancellation, fulfillment reservation finalization, provider webhook state projection for payments and shipments, seller settlement and payout APIs, fraud-review queues, and privacy access/erasure request workflows. HTTP/JSON providers use bounded timeouts, retries, exponential backoff, and per-connector circuit breakers; tune these with `PROVIDER_TIMEOUT_MS`, `PROVIDER_RETRIES`, `PROVIDER_FAILURE_THRESHOLD`, and `PROVIDER_CIRCUIT_RESET_MS`.
+
 ## Build and migrate
 
 ```bash

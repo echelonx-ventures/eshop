@@ -24,7 +24,11 @@ export const config = {
   rateLimitWindowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 60000),
   rateLimitMax: Number(process.env.RATE_LIMIT_MAX || 300),
   metricsToken: process.env.METRICS_TOKEN || '',
-  trustProxy: process.env.TRUST_PROXY === 'true'
+  trustProxy: process.env.TRUST_PROXY === 'true',
+  providerTimeoutMs: Number(process.env.PROVIDER_TIMEOUT_MS || 10000),
+  providerRetries: Number(process.env.PROVIDER_RETRIES || 2),
+  providerFailureThreshold: Number(process.env.PROVIDER_FAILURE_THRESHOLD || 5),
+  providerCircuitResetMs: Number(process.env.PROVIDER_CIRCUIT_RESET_MS || 30000)
 };
 
 export function assertProductionConfig() {
