@@ -46,6 +46,19 @@
     "mobileClients": {"configurationSource":"sdk", "adapterContract":"MarketlyMobileClient", "selection":"runtime-context"}
   },
   "connectorServiceTypes": ["payment","logistics","tax","search","recommendations","fraud","identity","notifications","media","analytics","support","pricing","translation","returns","fulfillment"],
+  "controlPlaneDomains": [
+    {"key":"global_infrastructure","scope":"tenant-universe-region-environment","supports":["active_active","sharding","replicas","cache","cdn","object_storage","event_stream","autoscaling","service_discovery","failover","rpo_rto"]},
+    {"key":"fulfillment_network","scope":"tenant-universe-region","supports":["warehouses","pick_pack_sort","robotics","carriers","labels","routing","last_mile","pickup","same_day"]},
+    {"key":"ml_platform","scope":"tenant-universe","supports":["behavioral_events","features","models","ranking","fraud","forecasting","evaluation","retraining"]},
+    {"key":"search_platform","scope":"tenant-universe-locale","supports":["distributed_cluster","synonyms","typos","languages","semantic","ranking","facets","autocomplete","experiments","quality_analytics"]},
+    {"key":"marketplace_operations","scope":"tenant-universe-country","supports":["kyc_kyb","seller_performance","moderation","brand_protection","tax","payouts"]},
+    {"key":"financial_platform","scope":"tenant-universe-currency","supports":["settlement","disputes","tax_documents","invoices","financing","wallet","gift_cards","memberships","reconciliation"]},
+    {"key":"customer_ecosystem","scope":"tenant-channel-locale","supports":["ios","android","push","sms","email","messaging","contact_center","procurement","accessibility","localization"]},
+    {"key":"security_compliance","scope":"tenant-environment","supports":["pci","soc2","iso27001","privacy","kms_hsm","siem","pam","incident_response","pentest","retention","legal_hold"]},
+    {"key":"reliability","scope":"tenant-environment","supports":["tracing","logging","slos","error_budgets","chaos","queue_lag","rollback","progressive_delivery","restore_verification"]},
+    {"key":"scale_validation","scope":"tenant-environment","supports":["large_datasets","concurrency","soak","failure_injection","objectives","capacity_history"]},
+    {"key":"integration_contract","scope":"tenant-service-provider-environment","supports":["live_providers","sandbox","certification","contract_tests","credentials","support_agreements"]}
+  ],
   "moduleDefinitions": [
     {"key":"wallet","displayName":"Wallet","labels":{"singular":"Wallet","balance":"Balance","add":"Add funds","send":"Send"},"capabilities":{"accounts":true,"ledger":true,"conversion":true},"entities":["wallet_account","wallet_transaction"],"units":["USD","GBP","EUR","INR","JPY"],"conversions":[{"fromUnit":"USD","toUnit":"GBP","rate":0.79},{"fromUnit":"USD","toUnit":"EUR","rate":0.92},{"fromUnit":"USD","toUnit":"INR","rate":83.1},{"fromUnit":"USD","toUnit":"JPY","rate":151.4}],"config":{"ledger":"double_entry_required"}},
     {"key":"fresh","displayName":"Fresh","labels":{"singular":"Fresh","delivery":"Fresh delivery","slot":"Delivery slot"},"capabilities":{"catalog":true,"inventory":true,"deliverySlots":true,"substitutions":true},"entities":["fresh_product","fresh_order","delivery_slot"],"units":[],"config":{"perishable":true}},

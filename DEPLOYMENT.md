@@ -30,6 +30,8 @@ The control plane supports health-aware data-plane candidates (`/api/admin/topol
 
 Promotions and coupons are managed through `/api/admin/promotions`; checkout accepts `couponCode` and records atomic redemptions. Notifications, disputes, seller order views, and refresh-token logout are available through their authenticated API routes. The versioned API contract is `openapi.yaml`; operational procedures are documented in `OPERATIONS_RUNBOOK.md`.
 
+The complete configuration-level domain registry is documented in `PLATFORM_CONTROL_PLANE.md`. Use the versioned control-plane APIs for infrastructure, fulfillment, ML, search, marketplace, finance, customer, security, reliability, scale, and integration settings. Cloud credentials and provider secrets must remain in the encrypted secret mechanism or deployment secret manager; control JSON accepts references, never plaintext secrets.
+
 ## Build and migrate
 
 ```bash

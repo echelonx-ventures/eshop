@@ -24,6 +24,7 @@ import {createExchange, createOffer, createVariant, listExchanges, listOffersWit
 import {metricsMiddleware, metricsText, sloSnapshot} from './observability.js';
 import {createRateLimiter} from './rate-limit.js';
 import {acceptWebhook} from './webhooks.js';
+import {CONTROL_TYPES, controlRevision, controlTypes, resolveControl, validateControlConfig} from './control-plane.js';
 
 const app = express();
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -62,6 +63,11 @@ app.get('/api/ready', asyncRoute(async (_req, res) => {
 
 app.get('/api/config', (_req, res) => res.json({platform:platformConfig.platform, tenants:platformConfig.tenants, universes:platformConfig.universes, locales:platformConfig.locales.map(({id,label}) => ({id,label})), currencies:platformConfig.currencies.map(({id,label}) => ({id,label})), extensionPoints:platformConfig.extensionPoints, defaults:publicRuntimeConfig()}));
 app.use('/api', resolveContext);
+
+app.get('/api/runtime-controls/:type/:key', asyncRoute(async (req, res) => {
+  const control = await resolveControl(req.context, req.params.type, req.params.key);
+  res.json({data:{type:control.controlType,key:control.controlKey,scopeType:control.scopeType,scopeKey:control.scopeKey,version:control.version,config:control.config}});
+}));
 
 app.post('/api/webhooks/:serviceType/:key', asyncRoute(async (req, res) => {
   const connector = await resolveConnector(req.context, req.params.serviceType, req.params.key);
@@ -780,6 +786,68 @@ app.get('/api/admin/audit-events', requireAuth, requireRole('admin','owner'), as
   const {page,pageSize,offset} = pageParams(req.query, {page:1,pageSize:50,maxPageSize:200});
   const result = await query(`select id,actor_id as "actorId",action,resource_type as "resourceType",resource_id as "resourceId",metadata,created_at as "createdAt" from audit_events where tenant_id = $1 order by created_at desc limit $2 offset $3`, [req.context.tenantId,pageSize,offset]);
   res.json({data:result.rows,pagination:{page,pageSize}});
+}));
+
+app.get('/api/admin/control-plane/types', requireAuth, requireRole('admin','owner'), asyncRoute(async (_req, res) => {
+  res.json({data:controlTypes()});
+}));
+
+app.get('/api/admin/control-plane', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const values = [req.context.tenantId];
+  const where = ['tenant_id = $1'];
+  if (req.query.type) { values.push(req.query.type); where.push(`control_type = $${values.length}`); }
+  if (req.query.status) { values.push(req.query.status); where.push(`status = $${values.length}`); }
+  const result = await query(`select id,control_type as "controlType",control_key as "controlKey",universe_id as "universeId",scope_type as "scopeType",scope_key as "scopeKey",region_key as "regionKey",environment,status,rollout_percentage as "rolloutPercentage",config,secret_ref is not null as "secretConfigured",version,effective_from as "effectiveFrom",effective_until as "effectiveUntil",updated_at as "updatedAt" from platform_controls where ${where.join(' and ')} order by control_type,control_key,scope_type,scope_key`, values);
+  res.json({data:result.rows});
+}));
+
+app.get('/api/admin/control-plane/:type/:key/revisions', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  if (!CONTROL_TYPES[req.params.type]) throw new HttpError(404, 'Control type was not found', 'control_type_not_found');
+  const result = await query(`select r.id,r.control_id as "controlId",r.version,r.config,r.config_hash as "configHash",r.status,r.changed_by as "changedBy",r.created_at as "createdAt" from platform_control_revisions r join platform_controls c on c.id = r.control_id where r.tenant_id = $1 and c.control_type = $2 and c.control_key = $3 order by r.version desc`, [req.context.tenantId,req.params.type,req.params.key]);
+  res.json({data:result.rows});
+}));
+
+app.put('/api/admin/control-plane/:type/:key', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const type = req.params.type;
+  const configValue = validateControlConfig(type, req.body.config || {});
+  const scopeType = req.body.scopeType || 'universe';
+  const scopeKey = req.body.scopeKey || req.context.universeId;
+  const universeId = req.body.universeId || req.context.universeId;
+  if (!['platform','tenant','universe','region','country','channel','environment'].includes(scopeType) || !scopeKey) throw new HttpError(400, 'A valid scopeType and scopeKey are required', 'invalid_control_scope');
+  const saved = await withTenant(req.context.tenantId, async client => {
+    const current = await client.query(`select id,version from platform_controls where tenant_id = $1 and universe_id = $2 and control_type = $3 and control_key = $4 and scope_type = $5 and scope_key = $6 for update`, [req.context.tenantId,universeId,type,req.params.key,scopeType,scopeKey]);
+    const version = current.rowCount ? Number(current.rows[0].version) + 1 : 1;
+    const values = [req.context.tenantId,universeId,type,req.params.key,scopeType,scopeKey,req.body.regionKey || null,req.body.environment || config.nodeEnv,req.body.status || 'active',Number(req.body.rolloutPercentage ?? 100),configValue,req.body.secretRef || null,version,req.body.effectiveFrom || new Date().toISOString(),req.body.effectiveUntil || null,req.user.sub];
+    const result = current.rowCount
+      ? await client.query(`update platform_controls set region_key = $2,environment = $3,status = $4,rollout_percentage = $5,config = $6,secret_ref = $7,version = $8,effective_from = $9,effective_until = $10,created_by = $11,updated_at = now() where id = $1 returning id,control_type as "controlType",control_key as "controlKey",universe_id as "universeId",scope_type as "scopeType",scope_key as "scopeKey",region_key as "regionKey",environment,status,rollout_percentage as "rolloutPercentage",config,secret_ref is not null as "secretConfigured",version,effective_from as "effectiveFrom",effective_until as "effectiveUntil"`, [current.rows[0].id,...values.slice(6)])
+      : await client.query(`insert into platform_controls (tenant_id,universe_id,control_type,control_key,scope_type,scope_key,region_key,environment,status,rollout_percentage,config,secret_ref,version,effective_from,effective_until,created_by) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) returning id,control_type as "controlType",control_key as "controlKey",universe_id as "universeId",scope_type as "scopeType",scope_key as "scopeKey",region_key as "regionKey",environment,status,rollout_percentage as "rolloutPercentage",config,secret_ref is not null as "secretConfigured",version,effective_from as "effectiveFrom",effective_until as "effectiveUntil"`, values);
+    const row = result.rows[0];
+    await client.query(`insert into platform_control_revisions (control_id,tenant_id,version,config,config_hash,status,changed_by) values ($1,$2,$3,$4,$5,$6,$7)`, [row.id,req.context.tenantId,version,configValue,controlRevision(configValue),row.status,req.user.sub]);
+    return row;
+  });
+  await query(`insert into audit_events (tenant_id,actor_id,action,resource_type,resource_id,metadata) values ($1,$2,'control_plane.updated','platform_control',$3,$4)`, [req.context.tenantId,req.user.sub,saved.id,{controlType:type,controlKey:req.params.key,scopeType,scopeKey,version:saved.version}]);
+  res.json({data:saved});
+}));
+
+app.get('/api/admin/operations', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select id,operation_type as "operationType",control_type as "controlType",control_key as "controlKey",target,status,requested_by as "requestedBy",metrics,evidence,error,started_at as "startedAt",finished_at as "finishedAt",created_at as "createdAt",updated_at as "updatedAt" from platform_operation_runs where tenant_id = $1 order by created_at desc limit 200`, [req.context.tenantId]);
+  res.json({data:result.rows});
+}));
+
+app.post('/api/admin/operations', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['operationType']);
+  const allowed = ['failover','restore','backup','chaos','load','soak','model_training','model_evaluation','search_experiment','deployment','provider_certification','reconciliation','security_scan'];
+  if (!allowed.includes(req.body.operationType)) throw new HttpError(400, 'Unsupported operation type', 'invalid_operation_type');
+  const result = await query(`insert into platform_operation_runs (tenant_id,operation_type,control_type,control_key,target,status,requested_by,metrics,evidence,started_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id,operation_type as "operationType",control_type as "controlType",control_key as "controlKey",target,status,requested_by as "requestedBy",metrics,evidence,started_at as "startedAt",created_at as "createdAt"`, [req.context.tenantId,req.body.operationType,req.body.controlType || null,req.body.controlKey || null,req.body.target || {},req.body.status || 'planned',req.user.sub,req.body.metrics || {},req.body.evidence || {},req.body.status === 'running' ? new Date().toISOString() : null]);
+  res.status(202).json({data:result.rows[0]});
+}));
+
+app.patch('/api/admin/operations/:id', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['status']);
+  if (!['planned','running','succeeded','failed','cancelled'].includes(req.body.status)) throw new HttpError(400, 'Unsupported operation status', 'invalid_operation_status');
+  const result = await query(`update platform_operation_runs set status = $1,metrics = coalesce($2,metrics),evidence = coalesce($3,evidence),error = $4,started_at = case when $1 = 'running' and started_at is null then now() else started_at end,finished_at = case when $1 in ('succeeded','failed','cancelled') then now() else finished_at end,updated_at = now() where id = $5 and tenant_id = $6 returning id,operation_type as "operationType",status,metrics,evidence,error,started_at as "startedAt",finished_at as "finishedAt"`, [req.body.status,req.body.metrics || null,req.body.evidence || null,req.body.error || null,req.params.id,req.context.tenantId]);
+  if (!result.rowCount) throw new HttpError(404, 'Operation run was not found', 'operation_not_found');
+  res.json({data:result.rows[0]});
 }));
 
 app.get('/api/admin/privacy/requests', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {

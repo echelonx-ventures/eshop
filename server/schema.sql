@@ -785,6 +785,63 @@ create table if not exists configuration_entries (
 );
 create index if not exists configuration_resolution_idx on configuration_entries (namespace, config_key, scope_type, scope_key, effective_from);
 
+create table if not exists platform_controls (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  universe_id text not null default '*',
+  control_type text not null,
+  control_key text not null,
+  scope_type text not null check (scope_type in ('platform','tenant','universe','region','country','channel','environment')),
+  scope_key text not null,
+  region_key text,
+  environment text not null default 'production',
+  status text not null default 'draft' check (status in ('draft','active','paused','retired')),
+  rollout_percentage numeric(5,2) not null default 100 check (rollout_percentage between 0 and 100),
+  config jsonb not null default '{}'::jsonb,
+  secret_ref text,
+  version integer not null default 1,
+  effective_from timestamptz not null default now(),
+  effective_until timestamptz,
+  created_by uuid references users(id),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (tenant_id, universe_id, control_type, control_key, scope_type, scope_key)
+);
+create index if not exists platform_controls_resolution_idx on platform_controls (tenant_id, universe_id, control_type, control_key, status, effective_from);
+
+create table if not exists platform_control_revisions (
+  id uuid primary key default gen_random_uuid(),
+  control_id uuid not null references platform_controls(id) on delete cascade,
+  tenant_id text not null references tenants(id) on delete cascade,
+  version integer not null,
+  config jsonb not null default '{}'::jsonb,
+  config_hash text not null,
+  status text not null,
+  changed_by uuid references users(id),
+  created_at timestamptz not null default now(),
+  unique (control_id, version)
+);
+create index if not exists platform_control_revisions_idx on platform_control_revisions (tenant_id, control_id, version desc);
+
+create table if not exists platform_operation_runs (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text references tenants(id) on delete cascade,
+  operation_type text not null check (operation_type in ('failover','restore','backup','chaos','load','soak','model_training','model_evaluation','search_experiment','deployment','provider_certification','reconciliation','security_scan')),
+  control_type text,
+  control_key text,
+  target jsonb not null default '{}'::jsonb,
+  status text not null default 'planned' check (status in ('planned','running','succeeded','failed','cancelled')),
+  requested_by uuid references users(id),
+  metrics jsonb not null default '{}'::jsonb,
+  evidence jsonb not null default '{}'::jsonb,
+  error text,
+  started_at timestamptz,
+  finished_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists platform_operation_runs_idx on platform_operation_runs (tenant_id, operation_type, status, created_at desc);
+
 create table if not exists data_planes (
   id uuid primary key default gen_random_uuid(),
   plane_key text unique not null,
@@ -1201,4 +1258,4 @@ create table if not exists resource_links (
 create index if not exists resource_links_from_idx on resource_links (tenant_id, universe_id, from_id, link_type);
 
 create or replace function set_updated_at() returns trigger language plpgsql as $$ begin new.updated_at = now(); return new; end $$;
-do $$ declare table_name text; begin foreach table_name in array array['tenants','products','carts','orders','payment_intents','payment_connectors','service_connectors','provider_secrets','runtime_config','entity_types','entity_records','workflow_definitions','module_definitions','value_accounts','data_planes','return_requests','exchange_requests','refunds','shipments','command_executions','resource_definitions','resource_records','order_inventory_reservations','seller_payouts','privacy_requests','fraud_reviews','notification_deliveries','fulfillment_nodes','fulfillment_node_inventory','advertising_campaigns','compliance_controls','promotion_rules','order_disputes'] loop execute format('drop trigger if exists %I_updated_at on %I', table_name, table_name); execute format('create trigger %I_updated_at before update on %I for each row execute function set_updated_at()', table_name, table_name); end loop; end $$;
+do $$ declare table_name text; begin foreach table_name in array array['tenants','products','carts','orders','payment_intents','payment_connectors','service_connectors','provider_secrets','runtime_config','entity_types','entity_records','workflow_definitions','module_definitions','value_accounts','data_planes','return_requests','exchange_requests','refunds','shipments','command_executions','resource_definitions','resource_records','order_inventory_reservations','seller_payouts','privacy_requests','fraud_reviews','notification_deliveries','fulfillment_nodes','fulfillment_node_inventory','advertising_campaigns','compliance_controls','promotion_rules','order_disputes','platform_controls','platform_operation_runs'] loop execute format('drop trigger if exists %I_updated_at on %I', table_name, table_name); execute format('create trigger %I_updated_at before update on %I for each row execute function set_updated_at()', table_name, table_name); end loop; end $$;
