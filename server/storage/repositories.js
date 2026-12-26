@@ -1,5 +1,5 @@
 export const repositoryContract = Object.freeze({
-  identity: ['findUserByEmail','createUser','addMembership','findRefreshToken','storeRefreshToken','revokeRefreshToken'],
+  identity: ['findUserByEmail','createUser','addMembership','findRefreshToken','storeRefreshToken','revokeRefreshToken','findMembership'],
   context: ['resolveTenantContext'],
   configuration: ['resolveConfiguration','readRuntimeConfig','writeRuntimeConfig'],
   registry: ['resolveEntityType','resolveRelationshipType','resolveWorkflow','resolvePolicy','resolveCommand','resolveStateMachine','listEntityTypes'],

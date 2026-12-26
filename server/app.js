@@ -25,6 +25,8 @@ import {metricsMiddleware, metricsText, sloSnapshot} from './observability.js';
 import {createRateLimiter} from './rate-limit.js';
 import {acceptWebhook} from './webhooks.js';
 import {CONTROL_TYPES, controlRevision, controlTypes, resolveControl, validateControlConfig} from './control-plane.js';
+import {resolveCatalogPrice, resolveFxRate, taxSnapshot} from './pricing.js';
+import {createEntitlement, listEntitlements, downloadEntitlement, createServiceBooking, listServiceBookings, transitionServiceBooking, createRental, listRentals, transitionRental, createRegulatedReview, transitionRegulatedReview, createTravelBooking, listTravelBookings, transitionTravelBooking, createPrescription, listPrescriptions, transitionPrescription, createSubscriptionContract, listSubscriptionContracts, transitionSubscriptionContract, createSettlement, listSettlements, transitionSettlement, listAllocations} from './verticals.js';
 
 const app = express();
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -37,7 +39,7 @@ app.use(express.json({limit:config.bodyLimit, verify:(req, _res, buffer) => {req
 app.use((req, res, next) => {req.requestId = crypto.randomUUID();res.setHeader('x-request-id', req.requestId);next();});
 app.use(metricsMiddleware);
 const limiter = createRateLimiter({windowMs:config.rateLimitWindowMs, max:config.rateLimitMax, key:req => req.ip || req.socket.remoteAddress || 'unknown'});
-app.use((req, res, next) => ['/api/live','/api/health','/api/ready','/api/metrics'].includes(req.path) ? next() : limiter(req, res, next));
+app.use((req, res, next) => ['/api/live','/api/health','/api/ready','/api/metrics'].includes(req.path) ? next() : Promise.resolve(limiter(req, res, next)).catch(next));
 
 app.get('/api/health', asyncRoute(async (_req, res) => {
   await health();
@@ -119,8 +121,8 @@ app.get('/api/catalog/search', asyncRoute(async (req, res) => {
     if (error.code !== 'connector_unavailable') throw error;
   }
   const {page,pageSize,offset} = pageParams(req.query);
-  const values = [req.context.tenantId,req.context.universeId,`%${q}%`,pageSize,offset];
-  const result = await query(`select p.id,p.product_type_key as "typeKey",p.sku,p.slug,p.title,p.description,p.media,p.attributes,p.price,p.currency,p.compare_at_price as "compareAtPrice",p.rating,p.review_count as "reviewCount",ts_rank(to_tsvector('simple',p.title || ' ' || p.description),websearch_to_tsquery('simple',$3)) as "relevance" from products p where p.tenant_id = $1 and p.universe_id = $2 and p.status = 'active' and (to_tsvector('simple',p.title || ' ' || p.description) @@ websearch_to_tsquery('simple',$3) or p.title ilike $3 or p.description ilike $3) order by "relevance" desc,p.rating desc,p.created_at desc limit $4 offset $5`, values);
+  const values = [req.context.tenantId,req.context.universeId,`%${q}%`,pageSize,offset,req.context.locale,req.context.region,req.context.countryCode,req.context.channel || 'web'];
+  const result = await query(`select p.id,p.product_type_key as "typeKey",p.sku,p.slug,coalesce(pl.title,p.title) as title,coalesce(pl.description,p.description) as description,p.media,p.attributes,p.price,p.currency,p.compare_at_price as "compareAtPrice",p.rating,p.review_count as "reviewCount",coalesce(cl.name,c.name) as category,ts_rank(to_tsvector('simple',coalesce(pl.title,p.title) || ' ' || coalesce(pl.description,p.description)),websearch_to_tsquery('simple',$3)) as "relevance" from products p left join product_localizations pl on pl.tenant_id = p.tenant_id and pl.universe_id = p.universe_id and pl.product_id = p.id and pl.locale = $6 left join categories c on c.id = p.category_id left join category_localizations cl on cl.tenant_id = c.tenant_id and cl.universe_id = c.universe_id and cl.category_id = c.id and cl.locale = $6 where p.tenant_id = $1 and p.universe_id = $2 and p.status = 'active' and (not exists (select 1 from catalog_publications cp0 where cp0.tenant_id = p.tenant_id and cp0.universe_id = p.universe_id and cp0.product_id = p.id) or exists (select 1 from catalog_publications cp where cp.tenant_id = p.tenant_id and cp.universe_id = p.universe_id and cp.product_id = p.id and cp.status = 'published' and cp.effective_from <= now() and (cp.effective_until is null or cp.effective_until > now()) and (cp.region_key is null or cp.region_key = $7) and (cp.country_code is null or cp.country_code = $8) and (cp.channel is null or cp.channel = $9))) and (to_tsvector('simple',coalesce(pl.title,p.title) || ' ' || coalesce(pl.description,p.description)) @@ websearch_to_tsquery('simple',$3) or coalesce(pl.title,p.title) ilike $3 or coalesce(pl.description,p.description) ilike $3 or coalesce(cl.name,c.name) ilike $3) order by "relevance" desc,p.rating desc,p.created_at desc limit $4 offset $5`, values);
   res.json({data:result.rows.map(productResponse),source:'local',pagination:{page,pageSize}});
 }));
 
@@ -136,8 +138,8 @@ app.get('/api/fulfillment/options', asyncRoute(async (req, res) => {
   requireBody(req.query, ['productId','quantity']);
   const quantity = Number(req.query.quantity);
   if (!Number.isInteger(quantity) || quantity < 1) throw new HttpError(400, 'quantity must be a positive integer', 'invalid_fulfillment_quantity');
-  const result = await query(`select n.id,n.node_key as "nodeKey",n.node_type as "nodeType",n.region_key as "regionKey",n.country_code as "countryCode",n.address,n.capabilities,ni.available,ni.reserved from fulfillment_nodes n join fulfillment_node_inventory ni on ni.node_id = n.id and ni.tenant_id = n.tenant_id where n.tenant_id = $1 and n.universe_id = $2 and n.status = 'active' and ni.product_id = $3 and ni.available >= $4 order by case when n.region_key = $5 then 0 else 1 end,n.priority asc,ni.available desc`, [req.context.tenantId,req.context.universeId,req.query.productId,quantity,req.context.region]);
-  const legacy = result.rowCount ? [] : (await query(`select null::uuid as id,'default' as "nodeKey",'legacy_inventory' as "nodeType",$1 as "regionKey",$2 as "countryCode",'{}'::jsonb as address,'{}'::jsonb as capabilities,available,reserved from inventory_items where tenant_id = $3 and product_id = $4 and location_code = 'default' and available >= $5`, [req.context.region,req.context.countryCode,req.context.tenantId,req.query.productId,quantity])).rows;
+  const result = await query(`select n.id,n.node_key as "nodeKey",n.node_type as "nodeType",n.region_key as "regionKey",n.country_code as "countryCode",n.address,n.capabilities,ni.variant_id as "variantId",ni.available,ni.reserved from fulfillment_nodes n join fulfillment_node_inventory ni on ni.node_id = n.id and ni.tenant_id = n.tenant_id where n.tenant_id = $1 and n.universe_id = $2 and n.status = 'active' and ni.product_id = $3 and ni.variant_id is not distinct from $4::uuid and ni.available >= $5 order by case when n.region_key = $6 then 0 else 1 end,n.priority asc,ni.available desc`, [req.context.tenantId,req.context.universeId,req.query.productId,req.query.variantId || null,quantity,req.context.region]);
+  const legacy = result.rowCount ? [] : (await query(`select null::uuid as id,'default' as "nodeKey",'legacy_inventory' as "nodeType",$1 as "regionKey",$2 as "countryCode",'{}'::jsonb as address,'{}'::jsonb as capabilities,available,reserved from inventory_items where tenant_id = $3 and product_id = $4 and variant_id is not distinct from $5::uuid and location_code = 'default' and available >= $6`, [req.context.region,req.context.countryCode,req.context.tenantId,req.query.productId,req.query.variantId || null,quantity])).rows;
   res.json({data:[...result.rows,...legacy].map(option => ({...option,available:Number(option.available),reserved:Number(option.reserved)})),routing:{requestedRegion:req.context.region,requestedCountry:req.context.countryCode}});
 }));
 
@@ -156,7 +158,11 @@ app.post('/api/ads/events', asyncRoute(async (req, res) => {
 }));
 
 function publicUser(user) { return {id:user.id, email:user.email, firstName:user.first_name, lastName:user.last_name, role:user.role}; }
-function productResponse(row) { return {...row, price:Number(row.price), compareAtPrice:row.compare_at_price === null ? null : Number(row.compare_at_price), rating:Number(row.rating), reviewCount:Number(row.review_count), media:row.media || [], attributes:row.attributes || {}}; }
+function productResponse(row) { return {...row, title:row.localizedTitle || row.title, description:row.localizedDescription || row.description, seo:row.localizedSeo || row.seo || {}, price:Number(row.price), compareAtPrice:row.compare_at_price === null ? null : Number(row.compare_at_price), rating:Number(row.rating), reviewCount:Number(row.review_count), media:row.media || [], attributes:row.attributes || {}}; }
+async function assertLocale(context, locale) {
+  const result = await query(`select locale from locale_definitions where tenant_id = $1 and (universe_id = $2 or universe_id is null) and locale = $3 and enabled = true order by case when universe_id = $2 then 0 else 1 end limit 1`, [context.tenantId,context.universeId,locale]);
+  if (!result.rowCount) throw new HttpError(422, 'Locale is not configured for this platform', 'locale_not_configured');
+}
 
 app.get('/api/experience', asyncRoute(async (req, res) => {
   const experience = await resolveConfiguration(req.context, 'experience', 'default', manifestConfiguration('experience', 'default', {}));
@@ -208,6 +214,39 @@ app.post('/api/subscriptions/:id/transition', requireAuth, asyncRoute(async (req
   const execution = await executeCommand(req.context, req.user, 'subscription.transition', {entityId:req.params.id,stateMachineKey:'subscription',fromState:req.body.fromState,event:req.body.event}, req.header('idempotency-key'));
   res.json({data:execution.output});
 }));
+
+app.get('/api/digital/entitlements', requireAuth, asyncRoute(async (req, res) => res.json({data:await listEntitlements(req.context,req.user.sub)})));
+app.post('/api/digital/entitlements', requireAuth, asyncRoute(async (req, res) => { requireBody(req.body,['productId']); res.status(201).json({data:await createEntitlement(req.context,req.user.sub,req.body)}); }));
+app.post('/api/digital/entitlements/:id/download', requireAuth, asyncRoute(async (req, res) => res.json({data:await downloadEntitlement(req.context,req.user.sub,req.params.id)})));
+
+app.get('/api/service-bookings', requireAuth, asyncRoute(async (req, res) => res.json({data:await listServiceBookings(req.context,req.user.sub)})));
+app.post('/api/service-bookings', requireAuth, asyncRoute(async (req, res) => { requireBody(req.body,['productId','startsAt','endsAt']); res.status(201).json({data:await createServiceBooking(req.context,req.user.sub,req.body)}); }));
+app.post('/api/service-bookings/:id/transition', requireAuth, asyncRoute(async (req, res) => { requireBody(req.body,['status']); res.json({data:await transitionServiceBooking(req.context,req.user.sub,req.params.id,req.body)}); }));
+
+app.get('/api/rentals', requireAuth, asyncRoute(async (req, res) => res.json({data:await listRentals(req.context,req.user.sub)})));
+app.post('/api/rentals', requireAuth, asyncRoute(async (req, res) => { requireBody(req.body,['productId','assetId','startsAt','endsAt']); res.status(201).json({data:await createRental(req.context,req.user.sub,req.body)}); }));
+app.post('/api/rentals/:id/transition', requireAuth, asyncRoute(async (req, res) => { requireBody(req.body,['status']); res.json({data:await transitionRental(req.context,req.user.sub,req.params.id,req.body)}); }));
+
+app.get('/api/travel/bookings', requireAuth, asyncRoute(async (req, res) => res.json({data:await listTravelBookings(req.context,req.user.sub)})));
+app.post('/api/travel/bookings', requireAuth, asyncRoute(async (req, res) => { requireBody(req.body,['itinerary','traveler']); res.status(201).json({data:await createTravelBooking(req.context,req.user.sub,req.body)}); }));
+app.post('/api/travel/bookings/:id/transition', requireAuth, asyncRoute(async (req, res) => { requireBody(req.body,['status']); res.json({data:await transitionTravelBooking(req.context,req.user.sub,req.params.id,req.body)}); }));
+
+app.get('/api/pharmacy/prescriptions', requireAuth, asyncRoute(async (req, res) => res.json({data:await listPrescriptions(req.context,req.user.sub)})));
+app.post('/api/pharmacy/prescriptions', requireAuth, asyncRoute(async (req, res) => { requireBody(req.body,['medications']); res.status(201).json({data:await createPrescription(req.context,req.user.sub,req.body)}); }));
+app.post('/api/admin/pharmacy/prescriptions/:id/transition', requireAuth, requireRole('admin','owner','support'), asyncRoute(async (req, res) => { requireBody(req.body,['status']); if(!['under_review','approved','rejected','fulfilled','cancelled'].includes(req.body.status)) throw new HttpError(400,'Invalid prescription status','invalid_prescription_status'); res.json({data:await transitionPrescription(req.context,req.user.sub,req.params.id,req.body)}); }));
+
+app.post('/api/regulated/reviews', requireAuth, asyncRoute(async (req, res) => { requireBody(req.body,['productId']); res.status(201).json({data:await createRegulatedReview(req.context,req.user.sub,req.body)}); }));
+app.post('/api/admin/regulated/reviews/:id/transition', requireAuth, requireRole('admin','owner','support'), asyncRoute(async (req, res) => { requireBody(req.body,['status']); if(!['approved','rejected','escalated'].includes(req.body.status)) throw new HttpError(400,'Invalid regulated review status','invalid_regulated_status'); res.json({data:await transitionRegulatedReview(req.context,req.user.sub,req.params.id,req.body)}); }));
+
+app.get('/api/subscription-contracts', requireAuth, asyncRoute(async (req, res) => res.json({data:await listSubscriptionContracts(req.context,req.user.sub)})));
+app.post('/api/subscription-contracts', requireAuth, asyncRoute(async (req, res) => { requireBody(req.body,['plan']); res.status(201).json({data:await createSubscriptionContract(req.context,req.user.sub,req.body)}); }));
+app.post('/api/subscription-contracts/:id/transition', requireAuth, asyncRoute(async (req, res) => { requireBody(req.body,['status']); res.json({data:await transitionSubscriptionContract(req.context,req.user.sub,req.params.id,req.body)}); }));
+
+app.get('/api/seller/marketplace-settlements', requireAuth, requireRole('seller','admin','owner'), asyncRoute(async (req, res) => res.json({data:await listSettlements(req.context,req.user,req.query.sellerId || null)})));
+app.post('/api/seller/marketplace-settlements', requireAuth, requireRole('seller','admin','owner'), asyncRoute(async (req, res) => { requireBody(req.body,['sellerId','amount']); res.status(201).json({data:await createSettlement(req.context,req.user,req.body)}); }));
+app.post('/api/admin/marketplace-settlements/:id/transition', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => { requireBody(req.body,['status']); res.json({data:await transitionSettlement(req.context,req.params.id,req.body)}); }));
+
+app.get('/api/orders/:id/fulfillment-allocations', requireAuth, asyncRoute(async (req, res) => res.json({data:await listAllocations(req.context,req.user.sub,req.params.id)})));
 
 app.post('/api/events', requireAuth, asyncRoute(async (req, res) => {
   const event = await publishEvent({type:req.body.type,source:req.body.source,subject:req.body.subject,data:req.body.data,context:req.context,correlationId:req.body.correlationId,causationId:req.body.causationId,eventId:req.body.eventId});
@@ -309,7 +348,7 @@ app.delete('/api/addresses/:id', requireAuth, asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/catalog/categories', asyncRoute(async (req, res) => {
-  const result = await query(`select id, slug, name, translations, parent_id as "parentId", sort_order as "sortOrder" from categories where tenant_id = $1 and universe_id = $2 and status = 'active' order by sort_order, name`, [req.context.tenantId, req.context.universeId]);
+  const result = await query(`select c.id,c.slug,coalesce(cl.name,c.name) as name,c.translations,cl.description,c.parent_id as "parentId",c.sort_order as "sortOrder" from categories c left join category_localizations cl on cl.tenant_id = c.tenant_id and cl.universe_id = c.universe_id and cl.category_id = c.id and cl.locale = $3 where c.tenant_id = $1 and c.universe_id = $2 and c.status = 'active' order by c.sort_order,coalesce(cl.name,c.name)`, [req.context.tenantId, req.context.universeId, req.context.locale]);
   res.json({data:result.rows});
 }));
 
@@ -325,16 +364,83 @@ app.get('/api/catalog/products', asyncRoute(async (req, res) => {
   if (req.query.category) {values.push(req.query.category); where.push(`c.slug = $${values.length}`);}
   if (req.query.minPrice) {values.push(Number(req.query.minPrice)); where.push(`p.price >= $${values.length}`);}
   if (req.query.maxPrice) {values.push(Number(req.query.maxPrice)); where.push(`p.price <= $${values.length}`);}
+  const regionIndex = values.length + 1; const countryIndex = values.length + 2; const channelIndex = values.length + 3;
+  values.push(req.context.region,req.context.countryCode,req.context.channel || 'web');
+  where.push(`(not exists (select 1 from catalog_publications cp0 where cp0.tenant_id = p.tenant_id and cp0.universe_id = p.universe_id and cp0.product_id = p.id) or exists (select 1 from catalog_publications cp where cp.tenant_id = p.tenant_id and cp.universe_id = p.universe_id and cp.product_id = p.id and cp.status = 'published' and cp.effective_from <= now() and (cp.effective_until is null or cp.effective_until > now()) and (cp.region_key is null or cp.region_key = $${regionIndex}) and (cp.country_code is null or cp.country_code = $${countryIndex}) and (cp.channel is null or cp.channel = $${channelIndex})))`);
   const count = await query(`select count(*)::int as count from products p left join categories c on c.id = p.category_id where ${where.join(' and ')}`, values);
   values.push(pageSize, offset);
-  const result = await query(`select p.id, p.product_type_key as "typeKey", p.sku, p.slug, p.title, p.description, p.media, p.attributes, p.price, p.currency, p.compare_at_price, p.rating, p.review_count, p.fulfillment_config as "fulfillmentConfig", p.compliance_data as "complianceData", c.slug as category from products p left join categories c on c.id = p.category_id where ${where.join(' and ')} order by p.created_at desc limit $${values.length - 1} offset $${values.length}`, values);
+  values.splice(2, 0, req.context.locale);
+  const localizedWhere = where.map(clause => clause.replace(/\$(\d+)/g, (_match, position) => `$${Number(position) >= 3 ? Number(position) + 1 : Number(position)}`));
+  const result = await query(`select p.id, p.product_type_key as "typeKey", p.sku, p.slug, coalesce(pl.title,p.title) as title, coalesce(pl.description,p.description) as description, p.media, p.attributes, p.price, p.currency, p.compare_at_price, p.rating, p.review_count, p.fulfillment_config as "fulfillmentConfig", p.compliance_data as "complianceData", c.slug as category from products p left join categories c on c.id = p.category_id left join product_localizations pl on pl.tenant_id = p.tenant_id and pl.universe_id = p.universe_id and pl.product_id = p.id and pl.locale = $3 where ${localizedWhere.join(' and ')} order by p.created_at desc limit $${values.length - 1} offset $${values.length}`, values);
   res.json({data:result.rows.map(productResponse), pagination:{page,pageSize,total:count.rows[0].count,totalPages:Math.ceil(count.rows[0].count / pageSize)}});
 }));
 
 app.get('/api/catalog/products/:id', asyncRoute(async (req, res) => {
-  const result = await query(`select p.*, c.slug as category, pt.display_name as "typeDisplayName", pt.schema as "typeSchema", pt.capabilities as "typeCapabilities", pt.fulfillment_modes as "typeFulfillmentModes" from products p left join categories c on c.id = p.category_id left join product_type_definitions pt on pt.tenant_id = p.tenant_id and (pt.universe_id = p.universe_id or pt.universe_id is null) and pt.type_key = p.product_type_key and pt.enabled = true where p.id = $1 and p.tenant_id = $2 and p.universe_id = $3 and p.status = 'active' order by case when pt.universe_id = p.universe_id then 0 else 1 end,pt.version desc limit 1`, [req.params.id, req.context.tenantId, req.context.universeId]);
+  const result = await query(`select p.*, coalesce(pl.title,p.title) as "localizedTitle", coalesce(pl.description,p.description) as "localizedDescription", pl.seo as "localizedSeo", c.slug as category, pt.display_name as "typeDisplayName", pt.schema as "typeSchema", pt.capabilities as "typeCapabilities", pt.fulfillment_modes as "typeFulfillmentModes" from products p left join categories c on c.id = p.category_id left join product_localizations pl on pl.tenant_id = p.tenant_id and pl.universe_id = p.universe_id and pl.product_id = p.id and pl.locale = $4 left join product_type_definitions pt on pt.tenant_id = p.tenant_id and (pt.universe_id = p.universe_id or pt.universe_id is null) and pt.type_key = p.product_type_key and pt.enabled = true where p.id = $1 and p.tenant_id = $2 and p.universe_id = $3 and p.status = 'active' and (not exists (select 1 from catalog_publications cp0 where cp0.tenant_id = p.tenant_id and cp0.universe_id = p.universe_id and cp0.product_id = p.id) or exists (select 1 from catalog_publications cp where cp.tenant_id = p.tenant_id and cp.universe_id = p.universe_id and cp.product_id = p.id and cp.status = 'published' and cp.effective_from <= now() and (cp.effective_until is null or cp.effective_until > now()) and (cp.region_key is null or cp.region_key = $5) and (cp.country_code is null or cp.country_code = $6) and (cp.channel is null or cp.channel = $7))) order by case when pt.universe_id = p.universe_id then 0 else 1 end,pt.version desc limit 1`, [req.params.id, req.context.tenantId, req.context.universeId, req.context.locale, req.context.region, req.context.countryCode, req.context.channel || 'web']);
   if (!result.rowCount) throw new HttpError(404, 'Product was not found', 'product_not_found');
   res.json({data:productResponse(result.rows[0])});
+}));
+
+app.get('/api/catalog/products/:id/localizations', asyncRoute(async (req, res) => {
+  const result = await query(`select locale,title,description,seo,media,version,updated_at as "updatedAt" from product_localizations where tenant_id = $1 and universe_id = $2 and product_id = $3 order by locale`, [req.context.tenantId,req.context.universeId,req.params.id]);
+  res.json({data:result.rows});
+}));
+
+app.get('/api/catalog/products/:id/variants/:variantId/localizations', asyncRoute(async (req, res) => {
+  const result = await query(`select vl.locale,coalesce(vl.title,v.title) as title,vl.options,vl.version,vl.updated_at as "updatedAt" from variant_localizations vl join product_variants v on v.id = vl.variant_id where vl.tenant_id = $1 and vl.universe_id = $2 and v.product_id = $3 and vl.variant_id = $4 order by vl.locale`, [req.context.tenantId,req.context.universeId,req.params.id,req.params.variantId]);
+  res.json({data:result.rows});
+}));
+
+app.get('/api/catalog/products/:id/measurements', asyncRoute(async (req, res) => {
+  const result = await query(`select pm.measurement_key as "measurementKey",pm.unit_key as "unitKey",pm.value,pm.min_value as "minValue",pm.max_value as "maxValue",pm.variant_id as "variantId",ud.dimension,ud.symbol,ud.display_name as "displayName" from product_measurements pm left join unit_definitions ud on ud.tenant_id = pm.tenant_id and ud.unit_key = pm.unit_key and (ud.universe_id = pm.universe_id or ud.universe_id is null) where pm.tenant_id = $1 and pm.universe_id = $2 and pm.product_id = $3 order by pm.measurement_key,pm.variant_id`, [req.context.tenantId,req.context.universeId,req.params.id]);
+  res.json({data:result.rows.map(row => ({...row,value:Number(row.value),minValue:row.minValue === null ? null : Number(row.minValue),maxValue:row.maxValue === null ? null : Number(row.maxValue)}))});
+}));
+
+app.get('/api/catalog/currencies', asyncRoute(async (req, res) => {
+  const result = await query(`select currency_code as "currencyCode",display_name as "displayName",symbol,decimal_places as "decimalPlaces" from currency_definitions where tenant_id = $1 and (universe_id = $2 or universe_id is null) and enabled = true order by currency_code`, [req.context.tenantId,req.context.universeId]);
+  res.json({data:result.rows});
+}));
+
+app.get('/api/catalog/fx-rates', asyncRoute(async (req, res) => {
+  requireBody(req.query,['from','to']);
+  const effectiveAt = req.query.effectiveAt ? new Date(req.query.effectiveAt) : new Date();
+  if (Number.isNaN(effectiveAt.getTime())) throw new HttpError(400,'effectiveAt must be a valid timestamp','invalid_timestamp');
+  const rate = await resolveFxRate(req.context,req.query.from,req.query.to,effectiveAt);
+  res.json({data:{from:String(req.query.from).toUpperCase(),to:String(req.query.to).toUpperCase(),...rate}});
+}));
+
+app.get('/api/catalog/units', asyncRoute(async (req, res) => {
+  const result = await query(`select unit_key as "unitKey",dimension,symbol,display_name as "displayName",base_unit_key as "baseUnitKey",to_base_factor as "toBaseFactor",decimal_places as "decimalPlaces" from unit_definitions where tenant_id = $1 and (universe_id = $2 or universe_id is null) and enabled = true and ($3::text is null or dimension = $3) order by dimension,unit_key`, [req.context.tenantId,req.context.universeId,req.query.dimension || null]);
+  res.json({data:result.rows.map(row => ({...row,toBaseFactor:Number(row.toBaseFactor)}))});
+}));
+
+app.get('/api/catalog/convert', asyncRoute(async (req, res) => {
+  requireBody(req.query,['amount','fromUnit','toUnit']);
+  const amount = Number(req.query.amount);
+  if (!Number.isFinite(amount)) throw new HttpError(400,'amount must be numeric','invalid_measurement');
+  const result = await query(`select unit_key as "unitKey",dimension,base_unit_key as "baseUnitKey",to_base_factor as "toBaseFactor" from unit_definitions where tenant_id = $1 and (universe_id = $2 or universe_id is null) and unit_key = any($3::text[]) and enabled = true`, [req.context.tenantId,req.context.universeId,[req.query.fromUnit,req.query.toUnit]]);
+  const from = result.rows.find(unit => unit.unitKey === req.query.fromUnit); const to = result.rows.find(unit => unit.unitKey === req.query.toUnit);
+  if (!from || !to) throw new HttpError(422,'Both units must be configured','unit_not_configured');
+  if (from.dimension !== to.dimension) throw new HttpError(422,'Units belong to different dimensions','unit_dimension_mismatch');
+  const value = amount * Number(from.toBaseFactor) / Number(to.toBaseFactor);
+  res.json({data:{amount,fromUnit:from.unitKey,toUnit:to.unitKey,dimension:from.dimension,value}});
+}));
+
+app.get('/api/catalog/products/:id/unit-price', asyncRoute(async (req, res) => {
+  requireBody(req.query,['measurementKey','unit']);
+  const result = await query(`select pm.value,pm.unit_key as "unitKey",u.dimension,u.to_base_factor as "toBaseFactor",target.dimension as "targetDimension",target.to_base_factor as "targetFactor" from product_measurements pm join unit_definitions u on u.tenant_id = pm.tenant_id and u.unit_key = pm.unit_key and (u.universe_id = pm.universe_id or u.universe_id is null) join unit_definitions target on target.tenant_id = pm.tenant_id and target.unit_key = $4 and (target.universe_id = pm.universe_id or target.universe_id is null) where pm.tenant_id = $1 and pm.universe_id = $2 and pm.product_id = $3 and pm.measurement_key = $5 and pm.variant_id is not distinct from $6::uuid limit 1`, [req.context.tenantId,req.context.universeId,req.params.id,req.query.unit,req.query.measurementKey,req.query.variantId || null]);
+  if (!result.rowCount) throw new HttpError(404,'Product measurement was not found','measurement_not_found');
+  const row=result.rows[0];
+  if (row.dimension !== row.targetDimension) throw new HttpError(422,'Unit dimension does not match the product measurement','unit_dimension_mismatch');
+  const quantity=Number(row.value) * Number(row.toBaseFactor) / Number(row.targetFactor);
+  if (quantity <= 0) throw new HttpError(422,'Product measurement must be greater than zero for unit pricing','invalid_measurement');
+  const price=await resolveCatalogPrice(req.context,req.params.id,req.query.variantId || null,1); const unitPrice=Number(price.unitPrice) / quantity;
+  res.json({data:{measurementKey:req.query.measurementKey,unit:req.query.unit,quantity,unitPrice,currency:price.currency,priceSource:price.priceSource}});
+}));
+
+app.get('/api/catalog/products/:id/prices', asyncRoute(async (req, res) => {
+  const result = await query(`select pb.price_book_key as "priceBookKey",pb.currency,pb.locale,pb.channel,pb.region_key as "regionKey",pb.country_code as "countryCode",pbe.product_id as "productId",pbe.variant_id as "variantId",pbe.price,pbe.compare_at_price as "compareAtPrice",pbe.min_quantity as "minQuantity" from price_book_entries pbe join price_books pb on pb.id = pbe.price_book_id where pb.tenant_id = $1 and (pb.universe_id = $2 or pb.universe_id is null) and pbe.product_id = $3 and pb.status = 'active' and pb.effective_from <= now() and (pb.effective_until is null or pb.effective_until > now()) and ($4::text is null or pb.currency = $4) order by pb.currency,pb.price_book_key,pbe.variant_id,pbe.min_quantity`, [req.context.tenantId,req.context.universeId,req.params.id,req.query.currency || null]);
+  res.json({data:result.rows.map(row => ({...row,price:Number(row.price),compareAtPrice:row.compareAtPrice === null ? null : Number(row.compareAtPrice),minQuantity:Number(row.minQuantity)}))});
 }));
 
 app.get('/api/catalog/products/:id/offers', asyncRoute(async (req, res) => {
@@ -350,6 +456,43 @@ app.post('/api/seller/catalog/products', requireAuth, requireRole('seller','admi
 }));
 app.patch('/api/seller/catalog/products/:productId', requireAuth, requireRole('seller','admin','owner'), asyncRoute(async (req, res) => {
   res.json({data:await updateCatalogProduct(req.context, req.body, req.user, req.params.productId)});
+}));
+
+app.put('/api/seller/catalog/products/:productId/localizations/:locale', requireAuth, requireRole('seller','admin','owner'), asyncRoute(async (req, res) => {
+  await assertLocale(req.context,req.params.locale);
+  requireBody(req.body, ['title','description']);
+  const product = await query(`select p.id from products p left join seller_profiles s on s.id = p.seller_id where p.id = $1 and p.tenant_id = $2 and p.universe_id = $3 and ($4 in ('admin','owner') or s.user_id = $5)`, [req.params.productId,req.context.tenantId,req.context.universeId,req.user.role,req.user.sub]);
+  if (!product.rowCount) throw new HttpError(404, 'Product was not found for this seller', 'product_not_found');
+  const result = await query(`insert into product_localizations (tenant_id,universe_id,product_id,locale,title,description,seo,media) values ($1,$2,$3,$4,$5,$6,$7,$8) on conflict (tenant_id,universe_id,product_id,locale) do update set title = excluded.title,description = excluded.description,seo = excluded.seo,media = excluded.media,version = product_localizations.version + 1,updated_at = now() returning locale,title,description,seo,media,version,updated_at as "updatedAt"`, [req.context.tenantId,req.context.universeId,req.params.productId,req.params.locale,req.body.title,req.body.description,req.body.seo || {},req.body.media || []]);
+  res.json({data:result.rows[0]});
+}));
+
+app.put('/api/seller/catalog/products/:productId/variants/:variantId/localizations/:locale', requireAuth, requireRole('seller','admin','owner'), asyncRoute(async (req, res) => {
+  await assertLocale(req.context,req.params.locale);
+  requireBody(req.body, ['title']);
+  const variant = await query(`select v.id,p.seller_id from product_variants v join products p on p.id = v.product_id left join seller_profiles s on s.id = p.seller_id where v.id = $1 and v.product_id = $2 and v.tenant_id = $3 and v.universe_id = $4 and ($5 in ('admin','owner') or s.user_id = $6)`, [req.params.variantId,req.params.productId,req.context.tenantId,req.context.universeId,req.user.role,req.user.sub]);
+  if (!variant.rowCount) throw new HttpError(404, 'Product variant was not found for this seller', 'variant_not_found');
+  const result = await query(`insert into variant_localizations (tenant_id,universe_id,variant_id,locale,title,options) values ($1,$2,$3,$4,$5,$6) on conflict (tenant_id,universe_id,variant_id,locale) do update set title = excluded.title,options = excluded.options,version = variant_localizations.version + 1,updated_at = now() returning locale,title,options,version,updated_at as "updatedAt"`, [req.context.tenantId,req.context.universeId,req.params.variantId,req.params.locale,req.body.title,req.body.options || {}]);
+  res.json({data:result.rows[0]});
+}));
+
+app.put('/api/seller/catalog/categories/:categoryId/localizations/:locale', requireAuth, requireRole('seller','admin','owner'), asyncRoute(async (req, res) => {
+  await assertLocale(req.context,req.params.locale);
+  requireBody(req.body, ['name']);
+  const category = await query(`select id from categories where id = $1 and tenant_id = $2 and universe_id = $3`, [req.params.categoryId,req.context.tenantId,req.context.universeId]);
+  if (!category.rowCount) throw new HttpError(404, 'Category was not found', 'category_not_found');
+  const result = await query(`insert into category_localizations (tenant_id,universe_id,category_id,locale,name,description) values ($1,$2,$3,$4,$5,$6) on conflict (tenant_id,universe_id,category_id,locale) do update set name = excluded.name,description = excluded.description,version = category_localizations.version + 1,updated_at = now() returning locale,name,description,version,updated_at as "updatedAt"`, [req.context.tenantId,req.context.universeId,req.params.categoryId,req.params.locale,req.body.name,req.body.description || null]);
+  res.json({data:result.rows[0]});
+}));
+
+app.put('/api/seller/catalog/products/:productId/measurements', requireAuth, requireRole('seller','admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['measurementKey','unitKey','value']);
+  const product = await query(`select p.id from products p left join seller_profiles s on s.id = p.seller_id where p.id = $1 and p.tenant_id = $2 and p.universe_id = $3 and ($4 in ('admin','owner') or s.user_id = $5)`, [req.params.productId,req.context.tenantId,req.context.universeId,req.user.role,req.user.sub]);
+  if (!product.rowCount) throw new HttpError(404, 'Product was not found for this seller', 'product_not_found');
+  const unit = await query(`select unit_key from unit_definitions where tenant_id = $1 and unit_key = $2 and enabled = true and (universe_id = $3 or universe_id is null)`, [req.context.tenantId,req.body.unitKey,req.context.universeId]);
+  if (!unit.rowCount) throw new HttpError(422, 'Unit is not configured', 'unit_not_configured');
+  const result = await query(`insert into product_measurements (tenant_id,universe_id,product_id,variant_id,measurement_key,unit_key,value,min_value,max_value) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict (tenant_id,universe_id,product_id,(coalesce(variant_id,'00000000-0000-0000-0000-000000000000'::uuid)),measurement_key) do update set unit_key = excluded.unit_key,value = excluded.value,min_value = excluded.min_value,max_value = excluded.max_value,updated_at = now() returning measurement_key as "measurementKey",unit_key as "unitKey",value,min_value as "minValue",max_value as "maxValue",variant_id as "variantId"`, [req.context.tenantId,req.context.universeId,req.params.productId,req.body.variantId || null,req.body.measurementKey,req.body.unitKey,req.body.value,req.body.minValue ?? null,req.body.maxValue ?? null]);
+  res.json({data:{...result.rows[0],value:Number(result.rows[0].value),minValue:result.rows[0].minValue === null ? null : Number(result.rows[0].minValue),maxValue:result.rows[0].maxValue === null ? null : Number(result.rows[0].maxValue)}});
 }));
 
 app.post('/api/seller/catalog/products/:productId/variants', requireAuth, requireRole('seller','admin','owner'), asyncRoute(async (req, res) => {
@@ -378,9 +521,15 @@ app.post('/api/catalog/products/:id/reviews', requireAuth, asyncRoute(async (req
   requireBody(req.body, ['rating','body']);
   const rating = Number(req.body.rating);
   if (!Number.isInteger(rating) || rating < 1 || rating > 5) throw new HttpError(400, 'Rating must be an integer from 1 to 5', 'validation_error');
-  const product = await query(`select id from products where id = $1 and tenant_id = $2 and universe_id = $3`, [req.params.id, req.context.tenantId, req.context.universeId]);
+  const product = await query(`select id from products where id = $1 and tenant_id = $2 and universe_id = $3 and status = 'active'`, [req.params.id, req.context.tenantId, req.context.universeId]);
   if (!product.rowCount) throw new HttpError(404, 'Product was not found', 'product_not_found');
-  const result = await query(`insert into reviews (tenant_id,product_id,user_id,order_id,rating,title,body) values ($1,$2,$3,$4,$5,$6,$7) returning id,rating,title,body,status,created_at as "createdAt"`, [req.context.tenantId, req.params.id, req.user.sub, req.body.orderId || null, rating, req.body.title || null, req.body.body]);
+  let orderId = null;
+  if (req.body.orderId) {
+    const order = await query(`select o.id from orders o join order_items oi on oi.order_id = o.id where o.id = $1 and o.tenant_id = $2 and o.universe_id = $3 and o.user_id = $4 and oi.product_id = $5 and o.status in ('paid','processing','shipped','delivered','returned','refunded')`, [req.body.orderId,req.context.tenantId,req.context.universeId,req.user.sub,req.params.id]);
+    if (!order.rowCount) throw new HttpError(422, 'The order is not eligible for a review of this product', 'review_order_invalid');
+    orderId = order.rows[0].id;
+  }
+  const result = await query(`insert into reviews (tenant_id,product_id,user_id,order_id,rating,title,body) values ($1,$2,$3,$4,$5,$6,$7) returning id,rating,title,body,status,created_at as "createdAt"`, [req.context.tenantId, req.params.id, req.user.sub, orderId, rating, req.body.title || null, req.body.body]);
   res.status(201).json({data:result.rows[0]});
 }));
 
@@ -389,9 +538,9 @@ async function getCart(req) {
   if (!cart.rowCount) {
     cart = await query(`insert into carts (tenant_id, universe_id, user_id, currency) values ($1, $2, $3, $4) returning id, currency, status`, [req.context.tenantId, req.context.universeId, req.user.sub, req.context.currency]);
   }
-  const items = await query(`select ci.product_id,ci.variant_id as "variantId",ci.offer_id as "offerId",ci.quantity,ci.unit_price,p.sku,p.title,p.media,p.currency,p.tax_code as "taxCode",p.product_type_key as "typeKey",p.fulfillment_config as "fulfillmentConfig",v.sku as "variantSku",o.offer_key as "offerKey" from cart_items ci join carts c on c.id = ci.cart_id join products p on p.id = ci.product_id left join product_variants v on v.id = ci.variant_id left join product_offers o on o.id = ci.offer_id where ci.cart_id = $1 order by ci.added_at`, [cart.rows[0].id]);
-  const subtotal = items.rows.reduce((sum, item) => sum + Number(item.unit_price) * item.quantity, 0);
-  return {id:cart.rows[0].id, currency:cart.rows[0].currency, items:items.rows.map(item => ({...item, unitPrice:Number(item.unit_price), total:Number(item.unit_price) * item.quantity})), subtotal};
+  const items = await query(`select ci.product_id,ci.variant_id as "variantId",ci.offer_id as "offerId",ci.quantity,ci.unit_price as "unitPrice",ci.source_currency as "sourceCurrency",ci.unit_currency as "unitCurrency",ci.fx_rate as "fxRate",ci.price_source as "priceSource",p.sku,p.title,p.media,p.currency,p.tax_code as "taxCode",p.product_type_key as "typeKey",p.fulfillment_config as "fulfillmentConfig",v.sku as "variantSku",o.offer_key as "offerKey" from cart_items ci join carts c on c.id = ci.cart_id join products p on p.id = ci.product_id left join product_variants v on v.id = ci.variant_id left join product_offers o on o.id = ci.offer_id where ci.cart_id = $1 order by ci.added_at`, [cart.rows[0].id]);
+  const subtotal = items.rows.reduce((sum, item) => sum + Number(item.unitPrice) * item.quantity, 0);
+  return {id:cart.rows[0].id, currency:cart.rows[0].currency, items:items.rows.map(item => ({...item, unitPrice:Number(item.unitPrice), fxRate:item.fxRate === null ? null : Number(item.fxRate), total:Number(item.unitPrice) * item.quantity})), subtotal};
 }
 
 async function resolvePromotion(context, cart, couponCode, userId) {
@@ -423,10 +572,35 @@ async function calculateCheckout(context, cart, shippingAddress, shippingOptionI
   if (!selectedShipping) throw new HttpError(422, 'No delivery option is available for this address', 'shipping_unavailable');
   const taxConnector = await resolveConnector(context, policy.taxServiceType || 'tax');
   const taxableSubtotal = Math.max(0, cart.subtotal - promotion.amount);
-  const tax = await executeConnector({connector:taxConnector,operation:'calculateTax',context,payload:{cart,items:cart.items,subtotal:taxableSubtotal,shipping:Number(selectedShipping.amount || 0),shippingAddress}});
+  const taxInclusive = Boolean(policy.taxInclusive);
+  const tax = await executeConnector({connector:taxConnector,operation:'calculateTax',context,payload:{cart,items:cart.items,subtotal:taxableSubtotal,shipping:Number(selectedShipping.amount || 0),shippingAddress,taxInclusive}});
   const shippingAmount = promotion.discountType === 'free_shipping' ? 0 : Number(selectedShipping.amount || 0);
-  const taxAmount = Number(tax.amount || 0);
-  return {subtotal:cart.subtotal,discount:promotion,shipping:shippingAmount,tax:taxAmount,total:Math.max(0, cart.subtotal - promotion.amount) + shippingAmount + taxAmount,currency:context.currency,shippingOption:selectedShipping,taxDetails:tax,connectors:{shipping:shippingConnector.connector_key,tax:taxConnector.connector_key}};
+  const taxDetails = taxSnapshot(tax, taxInclusive);
+  const taxAmount = Number(taxDetails.amount || 0);
+  const total = taxInclusive ? Math.max(0, cart.subtotal - promotion.amount) + shippingAmount : Math.max(0, cart.subtotal - promotion.amount) + shippingAmount + taxAmount;
+  return {subtotal:cart.subtotal,discount:promotion,shipping:shippingAmount,tax:taxAmount,total,currency:context.currency,taxInclusive,shippingOption:selectedShipping,taxDetails,connectors:{shipping:shippingConnector.connector_key,tax:taxConnector.connector_key}};
+}
+
+async function runIdempotentPaymentOperation(req, operation, input, handler) {
+  const key = req.header('idempotency-key');
+  if (!key || key.length > 200) throw new HttpError(400, 'Idempotency-Key header is required and must be at most 200 characters', 'idempotency_required');
+  const requestHash = crypto.createHash('sha256').update(JSON.stringify(input || {})).digest('hex');
+  const claimed = await query(`insert into payment_operation_idempotency (tenant_id,user_id,operation,idempotency_key,request_hash) values ($1,$2,$3,$4,$5) on conflict (tenant_id,user_id,operation,idempotency_key) do nothing returning status,response_status as "responseStatus",response_body as "responseBody",request_hash as "requestHash"`, [req.context.tenantId,req.user.sub,operation,key,requestHash]);
+  if (!claimed.rowCount) {
+    const existing = await query(`select status,response_status as "responseStatus",response_body as "responseBody",request_hash as "requestHash",error from payment_operation_idempotency where tenant_id = $1 and user_id = $2 and operation = $3 and idempotency_key = $4`, [req.context.tenantId,req.user.sub,operation,key]);
+    const row = existing.rows[0];
+    if (row.requestHash !== requestHash) throw new HttpError(409, 'Idempotency key was already used with different input', 'idempotency_conflict');
+    if (row.status === 'succeeded' && row.responseBody) return {replay:true,status:row.responseStatus,body:row.responseBody};
+    if (row.status === 'processing') throw new HttpError(409, 'This payment operation is already being processed', 'operation_in_progress');
+  }
+  try {
+    const result = await handler();
+    await query(`update payment_operation_idempotency set status = 'succeeded',response_status = $5,response_body = $6,updated_at = now() where tenant_id = $1 and user_id = $2 and operation = $3 and idempotency_key = $4`, [req.context.tenantId,req.user.sub,operation,key,result.status,result.body]);
+    return result;
+  } catch (error) {
+    await query(`update payment_operation_idempotency set status = 'failed',error = $5,updated_at = now() where tenant_id = $1 and user_id = $2 and operation = $3 and idempotency_key = $4`, [req.context.tenantId,req.user.sub,operation,key,{code:error.code || 'payment_operation_failed',message:error.message}]).catch(() => {});
+    throw error;
+  }
 }
 
 app.get('/api/cart', requireAuth, asyncRoute(async (req, res) => res.json({data:await getCart(req)})));
@@ -438,20 +612,16 @@ app.post('/api/cart/items', requireAuth, asyncRoute(async (req, res) => {
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > maxQuantity) throw new HttpError(400, `Quantity must be an integer between 1 and ${maxQuantity}`, 'validation_error');
   const product = await query(`select id, price from products where id = $1 and tenant_id = $2 and universe_id = $3 and status = 'active'`, [req.body.productId, req.context.tenantId, req.context.universeId]);
   if (!product.rowCount) throw new HttpError(404, 'Product was not found', 'product_not_found');
-  let unitPrice = Number(product.rows[0].price);
-  if (req.body.variantId) {
-    const variant = await query(`select id,price from product_variants where id = $1 and tenant_id = $2 and universe_id = $3 and product_id = $4 and status = 'active'`, [req.body.variantId, req.context.tenantId, req.context.universeId, req.body.productId]);
-    if (!variant.rowCount) throw new HttpError(422, 'Product variant was not found', 'variant_not_found');
-    unitPrice = Number(variant.rows[0].price);
-  }
+  let resolvedPrice = await resolveCatalogPrice(req.context, req.body.productId, req.body.variantId || null, quantity);
   if (req.body.offerId) {
-    const offer = await query(`select id,price,variant_id from product_offers where id = $1 and tenant_id = $2 and universe_id = $3 and product_id = $4 and status = 'active' and effective_from <= now() and (effective_until is null or effective_until > now())`, [req.body.offerId, req.context.tenantId, req.context.universeId, req.body.productId]);
+    const offer = await query(`select id,price,currency,variant_id from product_offers where id = $1 and tenant_id = $2 and universe_id = $3 and product_id = $4 and status = 'active' and effective_from <= now() and (effective_until is null or effective_until > now())`, [req.body.offerId, req.context.tenantId, req.context.universeId, req.body.productId]);
     if (!offer.rowCount) throw new HttpError(422, 'Product offer was not found or is no longer active', 'offer_not_found');
     if (offer.rows[0].variant_id && offer.rows[0].variant_id !== (req.body.variantId || null)) throw new HttpError(422, 'Offer does not belong to the selected variant', 'offer_variant_mismatch');
-    unitPrice = Number(offer.rows[0].price);
+    const fx = await resolveFxRate(req.context, offer.rows[0].currency, req.context.currency);
+    resolvedPrice = {unitPrice:Number(offer.rows[0].price) * fx.rate,compareAtPrice:null,currency:req.context.currency,sourceCurrency:offer.rows[0].currency,fxRate:fx.rate,priceSource:`offer:${req.body.offerId}`,priceBookId:null,effectiveFrom:fx.effectiveFrom};
   }
   const cart = await getCart(req);
-  await query(`insert into cart_items (cart_id,product_id,variant_id,offer_id,quantity,unit_price) values ($1,$2,$3,$4,$5,$6) on conflict (cart_id,product_id) do update set variant_id = excluded.variant_id,offer_id = excluded.offer_id,quantity = excluded.quantity,unit_price = excluded.unit_price`, [cart.id, product.rows[0].id, req.body.variantId || null, req.body.offerId || null, quantity, unitPrice]);
+  await query(`insert into cart_items (cart_id,product_id,variant_id,offer_id,quantity,unit_price,source_currency,unit_currency,fx_rate,price_source) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict (cart_id,product_id,(coalesce(variant_id,'00000000-0000-0000-0000-000000000000'::uuid))) do update set offer_id = excluded.offer_id,quantity = excluded.quantity,unit_price = excluded.unit_price,source_currency = excluded.source_currency,unit_currency = excluded.unit_currency,fx_rate = excluded.fx_rate,price_source = excluded.price_source`, [cart.id, product.rows[0].id, req.body.variantId || null, req.body.offerId || null, quantity, resolvedPrice.unitPrice, resolvedPrice.sourceCurrency, resolvedPrice.currency, resolvedPrice.fxRate, resolvedPrice.priceSource]);
   res.status(201).json({data:await getCart(req)});
 }));
 app.patch('/api/cart/items/:productId', requireAuth, asyncRoute(async (req, res) => {
@@ -460,8 +630,8 @@ app.patch('/api/cart/items/:productId', requireAuth, asyncRoute(async (req, res)
   const maxQuantity = Number(cartPolicy.maxQuantityPerLine);
   if (!Number.isInteger(quantity) || quantity < 0 || quantity > maxQuantity) throw new HttpError(400, `Quantity must be an integer between 0 and ${maxQuantity}`, 'validation_error');
   const cart = await getCart(req);
-  if (quantity === 0) await query(`delete from cart_items where cart_id = $1 and product_id = $2`, [cart.id, req.params.productId]);
-  else await query(`update cart_items set quantity = $1 where cart_id = $2 and product_id = $3`, [quantity, cart.id, req.params.productId]);
+  if (quantity === 0) await query(`delete from cart_items where cart_id = $1 and product_id = $2 and variant_id is not distinct from $3::uuid`, [cart.id, req.params.productId, req.body.variantId || null]);
+  else await query(`update cart_items set quantity = $1 where cart_id = $2 and product_id = $3 and variant_id is not distinct from $4::uuid`, [quantity, cart.id, req.params.productId, req.body.variantId || null]);
   res.json({data:await getCart(req)});
 }));
 
@@ -475,28 +645,39 @@ app.post('/api/checkout/quote', requireAuth, asyncRoute(async (req, res) => {
 app.post('/api/orders', requireAuth, asyncRoute(async (req, res) => {
   requireBody(req.body, ['shippingAddress']);
   const idempotencyKey = req.header('idempotency-key');
-  if (!idempotencyKey) throw new HttpError(400, 'Idempotency-Key header is required', 'idempotency_required');
-  const existing = await query(`select response_status, response_body from idempotency_keys where tenant_id = $1 and user_id = $2 and key = $3 and expires_at > now()`, [req.context.tenantId, req.user.sub, idempotencyKey]);
-  if (existing.rowCount && existing.rows[0].response_body) return res.status(existing.rows[0].response_status).json(existing.rows[0].response_body);
+  if (!idempotencyKey || idempotencyKey.length > 200) throw new HttpError(400, 'Idempotency-Key header is required and must be at most 200 characters', 'idempotency_required');
+  const requestHash = crypto.createHash('sha256').update(JSON.stringify(req.body)).digest('hex');
+  const claim = await query(`insert into idempotency_keys (tenant_id,user_id,key,request_hash,status,expires_at) values ($1,$2,$3,$4,'processing',now() + interval '24 hours') on conflict (tenant_id,user_id,key) do update set request_hash = excluded.request_hash,status = 'processing',response_status = null,response_body = null,updated_at = now(),expires_at = excluded.expires_at where idempotency_keys.expires_at <= now() or idempotency_keys.status = 'failed' returning key`, [req.context.tenantId,req.user.sub,idempotencyKey,requestHash]);
+  if (!claim.rowCount) {
+    const existing = await query(`select request_hash,response_status,response_body,status from idempotency_keys where tenant_id = $1 and user_id = $2 and key = $3 and expires_at > now()`, [req.context.tenantId, req.user.sub, idempotencyKey]);
+    if (existing.rows[0]?.request_hash !== requestHash) throw new HttpError(409, 'Idempotency key was already used with different input', 'idempotency_conflict');
+    if (existing.rows[0]?.status === 'succeeded' && existing.rows[0].response_body) return res.status(existing.rows[0].response_status).json(existing.rows[0].response_body);
+    throw new HttpError(409, 'This order is already being processed', 'operation_in_progress');
+  }
   const pricingCart = await getCart(req);
   if (!pricingCart.items.length) throw new HttpError(400, 'Your cart is empty', 'empty_cart');
   const checkout = await calculateCheckout(req.context, pricingCart, req.body.shippingAddress, req.body.shippingOptionId, req.body.couponCode, req.user.sub);
   const order = await withTenant(req.context.tenantId, async client => {
     const cart = await client.query(`select c.id from carts c where c.tenant_id = $1 and c.universe_id = $2 and c.user_id = $3 and c.status = 'active' for update`, [req.context.tenantId, req.context.universeId, req.user.sub]);
     if (!cart.rowCount) throw new HttpError(400, 'Your cart is empty', 'empty_cart');
-    const items = await client.query(`select ci.product_id,ci.variant_id,ci.offer_id,ci.quantity,ci.unit_price,p.sku,p.title,p.seller_id,p.media,p.attributes from cart_items ci join products p on p.id = ci.product_id where ci.cart_id = $1`, [cart.rows[0].id]);
+     const items = await client.query(`select ci.product_id,ci.variant_id,ci.offer_id,ci.quantity,ci.unit_price,p.sku,p.title,p.seller_id,p.media,p.attributes from cart_items ci join products p on p.id = ci.product_id where ci.cart_id = $1`, [cart.rows[0].id]);
     if (!items.rowCount) throw new HttpError(400, 'Your cart is empty', 'empty_cart');
-    for (const item of items.rows) {
-      const stock = await client.query(`select available from inventory_items where tenant_id = $1 and product_id = $2 and location_code = 'default' for update`, [req.context.tenantId, item.product_id]);
-      if (!stock.rowCount || stock.rows[0].available < item.quantity) throw new HttpError(409, `${item.title} is out of stock`, 'insufficient_inventory');
-    }
+     for (const item of items.rows) {
+       const nodeStock = await client.query(`select ni.node_id,n.node_key,ni.available from fulfillment_node_inventory ni join fulfillment_nodes n on n.id = ni.node_id where ni.tenant_id = $1 and n.universe_id = $2 and n.status = 'active' and ni.product_id = $3 and ni.variant_id is not distinct from $4::uuid and ni.available >= $5 order by case when n.region_key = $6 then 0 else 1 end,n.priority,ni.available desc for update of ni skip locked limit 1`, [req.context.tenantId,req.context.universeId,item.product_id,item.variant_id,item.quantity,req.context.region]);
+       if (nodeStock.rowCount) { item.fulfillment_node_id = nodeStock.rows[0].node_id; item.fulfillment_location = nodeStock.rows[0].node_key; continue; }
+       const stock = await client.query(`select available from inventory_items where tenant_id = $1 and product_id = $2 and variant_id is not distinct from $3::uuid and location_code = 'default' for update`, [req.context.tenantId, item.product_id, item.variant_id]);
+       if (!stock.rowCount || stock.rows[0].available < item.quantity) throw new HttpError(409, `${item.title} is out of stock`, 'insufficient_inventory');
+     }
     const subtotal = items.rows.reduce((sum, item) => sum + Number(item.unit_price) * item.quantity, 0);
      const shipping = checkout.shipping;
      const tax = checkout.tax;
      const discount = Number(checkout.discount?.amount || 0);
      const total = Math.max(0, subtotal - discount) + shipping + tax;
     const orderNumber = `MKT-${new Date().toISOString().slice(0,10).replaceAll('-','')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-     const inserted = await client.query(`insert into orders (tenant_id, universe_id, user_id, order_number, currency, subtotal, tax, shipping, total, shipping_address, billing_address, metadata) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id, order_number, status, currency, subtotal, tax, shipping, total, created_at`, [req.context.tenantId, req.context.universeId, req.user.sub, orderNumber, req.context.currency, subtotal, tax, shipping, total, req.body.shippingAddress, req.body.billingAddress || null, {checkout}]);
+      const currencySnapshot = {currency:req.context.currency,sourceCurrencies:[...new Set(items.rows.map(item => item.source_currency || item.currency))],capturedAt:new Date().toISOString()};
+      const priceSnapshot = {items:items.rows.map(item => ({productId:item.product_id,variantId:item.variant_id,offerId:item.offer_id,quantity:item.quantity,unitPrice:Number(item.unit_price),sourceCurrency:item.source_currency || item.currency,unitCurrency:item.unit_currency || req.context.currency,fxRate:item.fx_rate === null ? null : Number(item.fx_rate),priceSource:item.price_source || 'catalog'})),priceBookAsOf:new Date().toISOString()};
+      const snapshotRate = items.rows.length === 1 && items.rows[0].fx_rate !== null ? Number(items.rows[0].fx_rate) : 1;
+      const inserted = await client.query(`insert into orders (tenant_id, universe_id, user_id, order_number, currency, source_currency, fx_rate, tax_inclusive, subtotal, tax, shipping, total, shipping_address, billing_address, price_snapshot, tax_snapshot, currency_snapshot, metadata) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) returning id, order_number, status, currency, subtotal, tax, shipping, total, tax_inclusive as "taxInclusive", price_snapshot as "priceSnapshot", tax_snapshot as "taxSnapshot", currency_snapshot as "currencySnapshot", created_at`, [req.context.tenantId, req.context.universeId, req.user.sub, orderNumber, req.context.currency, items.rows[0].source_currency || req.context.currency, snapshotRate, Boolean(checkout.taxInclusive), subtotal, tax, shipping, total, req.body.shippingAddress, req.body.billingAddress || null, priceSnapshot, checkout.taxDetails, currencySnapshot, {checkout}]);
      const created = inserted.rows[0];
      if (checkout.discount?.couponId) {
        const coupon = await client.query(`select id,promotion_id as "promotionId",max_redemptions as "maxRedemptions",redemptions,max_redemptions_per_user as "maxRedemptionsPerUser" from coupon_codes where id = $1 and status = 'active' for update`, [checkout.discount.couponId]);
@@ -507,9 +688,11 @@ app.post('/api/orders', requireAuth, asyncRoute(async (req, res) => {
        await client.query(`update promotion_rules set usage_count = usage_count + 1 where id = $1`, [coupon.rows[0].promotionId]);
      }
     for (const item of items.rows) {
-      await client.query(`insert into order_items (order_id,product_id,variant_id,offer_id,seller_id,sku,title,quantity,unit_price,total,snapshot) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, [created.id, item.product_id, item.variant_id, item.offer_id, item.seller_id, item.sku, item.title, item.quantity, item.unit_price, Number(item.unit_price) * item.quantity, {media:item.media,attributes:item.attributes,variantId:item.variant_id,offerId:item.offer_id}]);
-      await client.query(`update inventory_items set available = available - $1, reserved = reserved + $1, version = version + 1 where tenant_id = $2 and product_id = $3 and location_code = 'default'`, [item.quantity, req.context.tenantId, item.product_id]);
-      await client.query(`insert into order_inventory_reservations (tenant_id,order_id,product_id,location_code,quantity) values ($1,$2,$3,'default',$4)`, [req.context.tenantId, created.id, item.product_id, item.quantity]);
+        const orderItem = await client.query(`insert into order_items (order_id,product_id,variant_id,offer_id,seller_id,sku,title,quantity,unit_price,total,source_currency,unit_currency,fx_rate,snapshot) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) returning id`, [created.id, item.product_id, item.variant_id, item.offer_id, item.seller_id, item.sku, item.title, item.quantity, item.unit_price, Number(item.unit_price) * item.quantity, item.source_currency || item.currency, item.unit_currency || req.context.currency, item.fx_rate, {media:item.media,attributes:item.attributes,variantId:item.variant_id,offerId:item.offer_id,sourceCurrency:item.source_currency || item.currency,unitCurrency:item.unit_currency || req.context.currency,fxRate:item.fx_rate === null ? null : Number(item.fx_rate)}]);
+        if (item.fulfillment_node_id) await client.query(`update fulfillment_node_inventory set available = available - $1,reserved = reserved + $1,version = version + 1,updated_at = now() where tenant_id = $2 and node_id = $3 and product_id = $4 and variant_id is not distinct from $5::uuid`, [item.quantity,req.context.tenantId,item.fulfillment_node_id,item.product_id,item.variant_id]);
+        else await client.query(`update inventory_items set available = available - $1, reserved = reserved + $1, version = version + 1 where tenant_id = $2 and product_id = $3 and variant_id is not distinct from $4::uuid and location_code = 'default'`, [item.quantity, req.context.tenantId, item.product_id, item.variant_id]);
+        await client.query(`insert into order_inventory_reservations (tenant_id,order_id,product_id,variant_id,node_id,location_code,quantity) values ($1,$2,$3,$4,$5,$6,$7) on conflict do nothing`, [req.context.tenantId, created.id, item.product_id, item.variant_id, item.fulfillment_node_id || null, item.fulfillment_location || 'default', item.quantity]);
+        await client.query(`insert into fulfillment_allocations (tenant_id,universe_id,order_id,order_item_id,node_id,product_id,variant_id,quantity,status,metadata) values ($1,$2,$3,$4,$5,$6,$7,$8,'allocated',$9)`, [req.context.tenantId,req.context.universeId,created.id,orderItem.rows[0].id,item.fulfillment_node_id || null,item.product_id,item.variant_id,item.quantity,{source:'checkout',locationCode:item.fulfillment_location || 'default'}]);
     }
     await client.query(`update carts set status = 'converted', updated_at = now() where id = $1`, [cart.rows[0].id]);
      await client.query(`insert into outbox_events (tenant_id, universe_id, event_type, aggregate_type, aggregate_id, payload) values ($1,$2,'order.created','order',$3,$4)`, [req.context.tenantId, req.context.universeId, created.id, {orderId:created.id, orderNumber:created.order_number}]);
@@ -518,7 +701,7 @@ app.post('/api/orders', requireAuth, asyncRoute(async (req, res) => {
   });
   const body = {data:order};
    const checkoutPolicy = await resolveConfiguration(req.context, 'checkout', 'pricing', manifestConfiguration('checkout', 'pricing', {}));
-  await query(`insert into idempotency_keys (tenant_id, user_id, key, request_hash, response_status, response_body, expires_at) values ($1,$2,$3,$4,$5,$6,now() + ($7 * interval '1 hour')) on conflict (tenant_id, user_id, key) do nothing`, [req.context.tenantId, req.user.sub, idempotencyKey, crypto.createHash('sha256').update(JSON.stringify(req.body)).digest('hex'), 201, body, Number(checkoutPolicy.idempotencyWindowHours)]);
+   await query(`update idempotency_keys set status = 'succeeded',response_status = $4,response_body = $5,expires_at = now() + ($6 * interval '1 hour'),updated_at = now() where tenant_id = $1 and user_id = $2 and key = $3`, [req.context.tenantId, req.user.sub, idempotencyKey, 201, body, Number(checkoutPolicy.idempotencyWindowHours)]);
   res.status(201).json(body);
 }));
 
@@ -540,8 +723,12 @@ app.post('/api/orders/:id/shipments', requireAuth, asyncRoute(async (req, res) =
   const provider = await executeConnector({connector,operation:'createShipment',context:req.context,payload:{order:order.rows[0],items:items.rows,request:req.body}});
   const shipment = await withTenant(req.context.tenantId, async client => {
     const inserted = await client.query(`insert into shipments (tenant_id,order_id,carrier,tracking_number,status,events) values ($1,$2,$3,$4,$5,$6) returning id,carrier,tracking_number as "trackingNumber",status,events,created_at as "createdAt",updated_at as "updatedAt"`, [req.context.tenantId, req.params.id, provider.carrier || null, provider.trackingNumber || null, provider.status || 'label_created', JSON.stringify([{type:'label_created',at:new Date().toISOString()}])]);
-    const reservations = await client.query(`update order_inventory_reservations set status = 'fulfilled', updated_at = now() where tenant_id = $1 and order_id = $2 and status = 'reserved' returning product_id as "productId",location_code as "locationCode",quantity`, [req.context.tenantId, req.params.id]);
-    for (const reservation of reservations.rows) await client.query(`update inventory_items set reserved = greatest(0,reserved - $1), version = version + 1, updated_at = now() where tenant_id = $2 and product_id = $3 and location_code = $4`, [reservation.quantity, req.context.tenantId, reservation.productId, reservation.locationCode]);
+      const reservations = await client.query(`update order_inventory_reservations set status = 'fulfilled', updated_at = now() where tenant_id = $1 and order_id = $2 and status = 'reserved' returning product_id as "productId",variant_id as "variantId",node_id as "nodeId",location_code as "locationCode",quantity`, [req.context.tenantId, req.params.id]);
+      for (const reservation of reservations.rows) {
+        if (reservation.nodeId) await client.query(`update fulfillment_node_inventory set reserved = greatest(0,reserved - $1),version = version + 1,updated_at = now() where tenant_id = $2 and node_id = $3 and product_id = $4 and variant_id is not distinct from $5::uuid`, [reservation.quantity,req.context.tenantId,reservation.nodeId,reservation.productId,reservation.variantId]);
+        else await client.query(`update inventory_items set reserved = greatest(0,reserved - $1), version = version + 1, updated_at = now() where tenant_id = $2 and product_id = $3 and variant_id is not distinct from $4::uuid and location_code = $5`, [reservation.quantity, req.context.tenantId, reservation.productId, reservation.variantId, reservation.locationCode]);
+      }
+      await client.query(`update fulfillment_allocations set status = 'shipped',shipment_id = $1,updated_at = now() where tenant_id = $2 and order_id = $3 and status in ('allocated','picked','packed')`, [inserted.rows[0].id,req.context.tenantId,req.params.id]);
     await client.query(`update orders set status = 'processing' where id = $1 and status = 'paid'`, [req.params.id]);
     await client.query(`insert into outbox_events (tenant_id,universe_id,event_type,aggregate_type,aggregate_id,payload) values ($1,$2,'shipment.created','shipment',$3,$4)`, [req.context.tenantId, req.context.universeId, inserted.rows[0].id, {shipmentId:inserted.rows[0].id,orderId:req.params.id}]);
     return inserted.rows[0];
@@ -552,10 +739,11 @@ app.post('/api/orders/:id/cancel', requireAuth, asyncRoute(async (req, res) => {
   const result = await withTenant(req.context.tenantId, async client => {
     const order = await client.query(`select id,order_number as "orderNumber",status from orders where id = $1 and tenant_id = $2 and universe_id = $3 and user_id = $4 for update`, [req.params.id, req.context.tenantId, req.context.universeId, req.user.sub]);
     if (!order.rowCount || !['pending_payment','paid','processing'].includes(order.rows[0].status)) throw new HttpError(409, 'This order cannot be cancelled', 'order_not_cancellable');
-    const reservations = await client.query(`select product_id as "productId",location_code as "locationCode",quantity from order_inventory_reservations where tenant_id = $1 and order_id = $2 and status = 'reserved' for update`, [req.context.tenantId, req.params.id]);
-    for (const reservation of reservations.rows) {
-      await client.query(`update inventory_items set available = available + $1, reserved = greatest(0,reserved - $1), version = version + 1, updated_at = now() where tenant_id = $2 and product_id = $3 and location_code = $4`, [reservation.quantity, req.context.tenantId, reservation.productId, reservation.locationCode]);
-    }
+      const reservations = await client.query(`select product_id as "productId",variant_id as "variantId",node_id as "nodeId",location_code as "locationCode",quantity from order_inventory_reservations where tenant_id = $1 and order_id = $2 and status = 'reserved' for update`, [req.context.tenantId, req.params.id]);
+     for (const reservation of reservations.rows) {
+        if (reservation.nodeId) await client.query(`update fulfillment_node_inventory set available = available + $1,reserved = greatest(0,reserved - $1),version = version + 1,updated_at = now() where tenant_id = $2 and node_id = $3 and product_id = $4 and variant_id is not distinct from $5::uuid`, [reservation.quantity,req.context.tenantId,reservation.nodeId,reservation.productId,reservation.variantId]);
+        else await client.query(`update inventory_items set available = available + $1, reserved = greatest(0,reserved - $1), version = version + 1, updated_at = now() where tenant_id = $2 and product_id = $3 and variant_id is not distinct from $4::uuid and location_code = $5`, [reservation.quantity, req.context.tenantId, reservation.productId, reservation.variantId, reservation.locationCode]);
+      }
     await client.query(`update order_inventory_reservations set status = 'released', updated_at = now() where tenant_id = $1 and order_id = $2 and status = 'reserved'`, [req.context.tenantId, req.params.id]);
     const changed = await client.query(`update orders set status = 'cancelled', updated_at = now() where id = $1 returning id,order_number as "orderNumber",status`, [req.params.id]);
     await client.query(`insert into outbox_events (tenant_id, universe_id, event_type, aggregate_type, aggregate_id, payload) values ($1,$2,'order.cancelled','order',$3,$4)`, [req.context.tenantId, req.context.universeId, req.params.id, {orderId:req.params.id,releasedQuantity:reservations.rows.reduce((total,row) => total + Number(row.quantity), 0)}]);
@@ -593,41 +781,48 @@ app.post('/api/admin/post-purchase-requests/:id/transition', requireAuth, requir
 
 app.post('/api/payments/intents', requireAuth, asyncRoute(async (req, res) => {
   requireBody(req.body, ['orderId']);
-  const order = await query(`select id,total,currency,status from orders where id = $1 and tenant_id = $2 and universe_id = $3 and user_id = $4`, [req.body.orderId, req.context.tenantId, req.context.universeId, req.user.sub]);
-  if (!order.rowCount) throw new HttpError(404, 'Order was not found', 'order_not_found');
-  if (order.rows[0].status !== 'pending_payment') throw new HttpError(409, 'This order does not require payment', 'payment_not_required');
-  const checkoutPolicy = await resolveConfiguration(req.context, 'checkout', 'pricing', manifestConfiguration('checkout', 'pricing', {}));
-  const connector = await resolveConnector(req.context, checkoutPolicy.serviceType, req.body.connectorKey);
-  const providerResult = await executeConnector({connector, operation:'createIntent', context:req.context, payload:{order:order.rows[0],request:req.body}});
-  const result = await query(`insert into payment_intents (tenant_id,order_id,user_id,provider_connector_id,provider,provider_intent_id,amount,currency,status,metadata) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id,provider,provider_intent_id as "providerIntentId",amount,currency,status,metadata,created_at as "createdAt"`, [req.context.tenantId, req.body.orderId, req.user.sub, connector.id, connector.connector_key, providerResult.providerIntentId || null, order.rows[0].total, order.rows[0].currency, providerResult.status || 'requires_payment_method', providerResult.metadata || {}]);
-  res.status(201).json({data:{...result.rows[0], clientSecret:providerResult.clientSecret, redirectUrl:providerResult.redirectUrl, connectorKey:connector.connector_key}});
+  const execution = await runIdempotentPaymentOperation(req, 'intent.create', req.body, async () => {
+    const order = await query(`select id,total,currency,status from orders where id = $1 and tenant_id = $2 and universe_id = $3 and user_id = $4`, [req.body.orderId, req.context.tenantId, req.context.universeId, req.user.sub]);
+    if (!order.rowCount) throw new HttpError(404, 'Order was not found', 'order_not_found');
+    if (order.rows[0].status !== 'pending_payment') throw new HttpError(409, 'This order does not require payment', 'payment_not_required');
+    const checkoutPolicy = await resolveConfiguration(req.context, 'checkout', 'pricing', manifestConfiguration('checkout', 'pricing', {}));
+    const connector = await resolveConnector(req.context, checkoutPolicy.serviceType, req.body.connectorKey);
+    const providerResult = await executeConnector({connector, operation:'createIntent', context:req.context, payload:{order:order.rows[0],request:req.body}});
+    const result = await query(`insert into payment_intents (tenant_id,order_id,user_id,provider_connector_id,provider,provider_intent_id,amount,currency,status,metadata) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id,provider,provider_intent_id as "providerIntentId",amount,currency,status,metadata,created_at as "createdAt"`, [req.context.tenantId, req.body.orderId, req.user.sub, connector.id, connector.connector_key, providerResult.providerIntentId || null, order.rows[0].total, order.rows[0].currency, providerResult.status || 'requires_payment_method', providerResult.metadata || {}]);
+    return {status:201,body:{data:{...result.rows[0], clientSecret:providerResult.clientSecret, redirectUrl:providerResult.redirectUrl, connectorKey:connector.connector_key}}};
+  });
+  res.status(execution.status).json(execution.body);
 }));
 
 app.post('/api/payments/intents/:id/confirm', requireAuth, asyncRoute(async (req, res) => {
-  const intent = await query(`select pi.id,pi.order_id as "orderId",pi.provider_intent_id as "providerIntentId",pi.amount,pi.currency,pi.status,pi.provider_connector_id as "providerConnectorId",pi.provider,sc.connector_key as "connectorKey",sc.adapter_module as "adapterModule",sc.config,sc.capabilities,sc.secret_ref as "secretRef",o.status as "orderStatus" from payment_intents pi join orders o on o.id = pi.order_id left join service_connectors sc on sc.id = pi.provider_connector_id where pi.id = $1 and pi.tenant_id = $2 and pi.user_id = $3`, [req.params.id, req.context.tenantId, req.user.sub]);
-  if (!intent.rowCount) throw new HttpError(404, 'Payment intent was not found', 'payment_intent_not_found');
-  if (intent.rows[0].status === 'succeeded') return res.json({data:intent.rows[0]});
-  if (intent.rows[0].status !== 'requires_payment_method') throw new HttpError(409, 'Payment intent cannot be confirmed', 'payment_not_confirmable');
-  const paymentResult = await executeConnector({connector:{id:intent.rows[0].providerConnectorId,connector_key:intent.rows[0].connectorKey,service_type:'payment',adapter_module:intent.rows[0].adapterModule,config:intent.rows[0].config,capabilities:intent.rows[0].capabilities,secret_ref:intent.rows[0].secretRef}, operation:'confirmIntent', context:req.context, payload:{paymentIntent:intent.rows[0],request:req.body}});
-  const updated = await withTenant(req.context.tenantId, async client => {
-    const changed = await client.query(`update payment_intents set status = $1,provider_reference = $2,metadata = metadata || $3::jsonb,updated_at = now() where id = $4 and status = 'requires_payment_method' returning id,order_id as "orderId",provider,provider_intent_id as "providerIntentId",provider_reference as "providerReference",amount,currency,status,metadata,created_at as "createdAt"`, [paymentResult.status, paymentResult.providerReference || null, JSON.stringify(paymentResult.metadata || {}), req.params.id]);
-    if (!changed.rowCount) throw new HttpError(409, 'Payment intent was changed by another request', 'payment_version_conflict');
-     if (paymentResult.status === 'succeeded') {
-       await client.query(`update orders set status = 'paid',payment_status = 'succeeded',payment_reference = $1,updated_at = now() where id = $2 and status = 'pending_payment'`, [paymentResult.providerReference || null, intent.rows[0].orderId]);
-       const sellerItems = await client.query(`select seller_id as "sellerId",sum(total) as total from order_items where order_id = $1 and seller_id is not null group by seller_id`, [intent.rows[0].orderId]);
-       for (const item of sellerItems.rows) {
-         const gross = Number(item.total);
-         const commission = Number((gross * 0.15).toFixed(4));
-         await client.query(`insert into seller_ledger_entries (tenant_id,universe_id,seller_id,order_id,entry_type,amount,currency,metadata) values ($1,$2,$3,$4,'sale',$5,$6,$7),($1,$2,$3,$4,'commission',$8,$6,$9)`, [req.context.tenantId, req.context.universeId, item.sellerId, intent.rows[0].orderId, gross - commission, intent.rows[0].currency, {gross,commission}, -commission, {rate:0.15}]);
-       }
-     }
-    await client.query(`insert into outbox_events (tenant_id,universe_id,event_type,aggregate_type,aggregate_id,payload) values ($1,$2,'payment.authorized','payment_intent',$3,$4)`, [req.context.tenantId, req.context.universeId, req.params.id, {paymentIntentId:req.params.id,orderId:intent.rows[0].orderId,status:paymentResult.status}]);
-    return changed.rows[0];
+  const execution = await runIdempotentPaymentOperation(req, 'intent.confirm', {intentId:req.params.id,...req.body}, async () => {
+    const intent = await query(`select pi.id,pi.order_id as "orderId",pi.provider_intent_id as "providerIntentId",pi.amount,pi.currency,pi.status,pi.provider_connector_id as "providerConnectorId",pi.provider,sc.connector_key as "connectorKey",sc.adapter_module as "adapterModule",sc.config,sc.capabilities,sc.secret_ref as "secretRef",o.status as "orderStatus" from payment_intents pi join orders o on o.id = pi.order_id left join service_connectors sc on sc.id = pi.provider_connector_id where pi.id = $1 and pi.tenant_id = $2 and pi.user_id = $3`, [req.params.id, req.context.tenantId, req.user.sub]);
+    if (!intent.rowCount) throw new HttpError(404, 'Payment intent was not found', 'payment_intent_not_found');
+    if (intent.rows[0].status === 'succeeded') return {status:200,body:{data:intent.rows[0]}};
+    if (intent.rows[0].status !== 'requires_payment_method') throw new HttpError(409, 'Payment intent cannot be confirmed', 'payment_not_confirmable');
+    const paymentResult = await executeConnector({connector:{id:intent.rows[0].providerConnectorId,connector_key:intent.rows[0].connectorKey,service_type:'payment',adapter_module:intent.rows[0].adapterModule,config:intent.rows[0].config,capabilities:intent.rows[0].capabilities,secret_ref:intent.rows[0].secretRef}, operation:'confirmIntent', context:req.context, payload:{paymentIntent:intent.rows[0],request:req.body}});
+    const updated = await withTenant(req.context.tenantId, async client => {
+      const changed = await client.query(`update payment_intents set status = $1,provider_reference = $2,metadata = metadata || $3::jsonb,updated_at = now() where id = $4 and status = 'requires_payment_method' returning id,order_id as "orderId",provider,provider_intent_id as "providerIntentId",provider_reference as "providerReference",amount,currency,status,metadata,created_at as "createdAt"`, [paymentResult.status, paymentResult.providerReference || null, JSON.stringify(paymentResult.metadata || {}), req.params.id]);
+      if (!changed.rowCount) throw new HttpError(409, 'Payment intent was changed by another request', 'payment_version_conflict');
+      if (paymentResult.status === 'succeeded') {
+        await client.query(`update orders set status = 'paid',payment_status = 'succeeded',payment_reference = $1,updated_at = now() where id = $2 and status = 'pending_payment'`, [paymentResult.providerReference || null, intent.rows[0].orderId]);
+        const sellerItems = await client.query(`select seller_id as "sellerId",sum(total) as total from order_items where order_id = $1 and seller_id is not null group by seller_id`, [intent.rows[0].orderId]);
+        for (const item of sellerItems.rows) {
+          const gross = Number(item.total);
+          const commission = Number((gross * 0.15).toFixed(4));
+          await client.query(`insert into seller_ledger_entries (tenant_id,universe_id,seller_id,order_id,entry_type,amount,currency,metadata) values ($1,$2,$3,$4,'sale',$5,$6,$7),($1,$2,$3,$4,'commission',$8,$6,$9)`, [req.context.tenantId, req.context.universeId, item.sellerId, intent.rows[0].orderId, gross - commission, intent.rows[0].currency, {gross,commission}, -commission, {rate:0.15}]);
+        }
+      }
+      await client.query(`insert into outbox_events (tenant_id,universe_id,event_type,aggregate_type,aggregate_id,payload) values ($1,$2,'payment.authorized','payment_intent',$3,$4)`, [req.context.tenantId, req.context.universeId, req.params.id, {paymentIntentId:req.params.id,orderId:intent.rows[0].orderId,status:paymentResult.status}]);
+      return changed.rows[0];
+    });
+    return {status:200,body:{data:updated}};
   });
-  res.json({data:updated});
+  res.status(execution.status).json(execution.body);
 }));
 
 app.post('/api/payments/intents/:id/refund', requireAuth, asyncRoute(async (req, res) => {
+  if (!req.header('idempotency-key') || req.header('idempotency-key').length > 200) throw new HttpError(400, 'Idempotency-Key header is required and must be at most 200 characters', 'idempotency_required');
   const intent = await query(`select pi.id,pi.order_id as "orderId",pi.provider_intent_id as "providerIntentId",pi.provider_connector_id as "providerConnectorId",pi.amount,pi.currency,pi.status,pi.provider,sc.connector_key as "connectorKey",sc.adapter_module as "adapterModule",sc.config,sc.capabilities,sc.secret_ref as "secretRef",o.status as "orderStatus" from payment_intents pi join orders o on o.id = pi.order_id left join service_connectors sc on sc.id = pi.provider_connector_id where pi.id = $1 and pi.tenant_id = $2 and pi.user_id = $3`, [req.params.id, req.context.tenantId, req.user.sub]);
   if (!intent.rowCount) throw new HttpError(404, 'Payment intent was not found', 'payment_intent_not_found');
   const payment = intent.rows[0];
@@ -728,7 +923,7 @@ app.post('/api/entities/:entityType/:id/relationships/:relationshipKey', require
 }));
 
 app.get('/api/seller/products', requireAuth, requireRole('seller','admin','owner'), asyncRoute(async (req, res) => {
-  const result = await query(`select p.id, p.sku, p.title, p.price, p.status, i.available, i.reserved from products p left join inventory_items i on i.product_id = p.id and i.tenant_id = p.tenant_id and i.location_code = 'default' where p.tenant_id = $1 and p.universe_id = $2 and ($3 in ('admin','owner') or p.seller_id = (select id from seller_profiles where user_id = $4 and tenant_id = $1)) order by p.created_at desc`, [req.context.tenantId, req.context.universeId, req.user.role, req.user.sub]);
+  const result = await query(`select p.id, p.sku, p.title, p.price, p.status, i.variant_id as "variantId", i.available, i.reserved from products p left join inventory_items i on i.product_id = p.id and i.tenant_id = p.tenant_id and i.location_code = 'default' where p.tenant_id = $1 and p.universe_id = $2 and ($3 in ('admin','owner') or p.seller_id = (select id from seller_profiles where user_id = $4 and tenant_id = $1)) order by p.created_at desc`, [req.context.tenantId, req.context.universeId, req.user.role, req.user.sub]);
   res.json({data:result.rows.map(row => ({...row, price:Number(row.price), available:Number(row.available || 0), reserved:Number(row.reserved || 0)}))});
 }));
 
@@ -747,7 +942,11 @@ app.post('/api/seller/inventory', requireAuth, requireRole('seller','admin','own
   if (!Number.isInteger(quantity) || quantity < 0) throw new HttpError(400, 'quantity must be a non-negative integer', 'invalid_inventory_quantity');
   const ownership = await query(`select p.id from products p where p.id = $1 and p.tenant_id = $2 and p.universe_id = $3 and ($4 in ('admin','owner') or p.seller_id = (select id from seller_profiles where user_id = $5 and tenant_id = $2))`, [req.body.productId,req.context.tenantId,req.context.universeId,req.user.role,req.user.sub]);
   if (!ownership.rowCount) throw new HttpError(404, 'Product was not found for this seller', 'product_not_found');
-  const result = await query(`insert into inventory_items (tenant_id,product_id,location_code,available,reorder_point) values ($1,$2,$3,$4,$5) on conflict (tenant_id,product_id,location_code) do update set available = excluded.available,reorder_point = excluded.reorder_point,version = inventory_items.version + 1,updated_at = now() returning product_id as "productId",location_code as "locationCode",available,reserved,reorder_point as "reorderPoint",version,updated_at as "updatedAt"`, [req.context.tenantId,req.body.productId,locationCode,quantity,Number(req.body.reorderPoint || 0)]);
+  if (req.body.variantId) {
+    const variant = await query(`select id from product_variants where id = $1 and tenant_id = $2 and universe_id = $3 and product_id = $4 and status <> 'archived'`, [req.body.variantId,req.context.tenantId,req.context.universeId,req.body.productId]);
+    if (!variant.rowCount) throw new HttpError(422, 'Variant does not belong to this product', 'variant_product_mismatch');
+  }
+  const result = await query(`insert into inventory_items (tenant_id,product_id,variant_id,location_code,available,reorder_point) values ($1,$2,$3,$4,$5,$6) on conflict (tenant_id,product_id,location_code,(coalesce(variant_id,'00000000-0000-0000-0000-000000000000'::uuid))) do update set available = excluded.available,reorder_point = excluded.reorder_point,version = inventory_items.version + 1,updated_at = now() returning product_id as "productId",variant_id as "variantId",location_code as "locationCode",available,reserved,reorder_point as "reorderPoint",version,updated_at as "updatedAt"`, [req.context.tenantId,req.body.productId,req.body.variantId || null,locationCode,quantity,Number(req.body.reorderPoint || 0)]);
   res.json({data:{...result.rows[0],available:Number(result.rows[0].available),reserved:Number(result.rows[0].reserved),reorderPoint:Number(result.rows[0].reorderPoint)}});
 }));
 
@@ -1056,7 +1255,11 @@ app.put('/api/admin/fulfillment/nodes/:key', requireAuth, requireRole('admin','o
 app.put('/api/admin/fulfillment/nodes/:nodeId/inventory/:productId', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
   const quantity = Number(req.body.available);
   if (!Number.isInteger(quantity) || quantity < 0) throw new HttpError(400, 'available must be a non-negative integer', 'invalid_node_inventory');
-  const result = await query(`insert into fulfillment_node_inventory (tenant_id,node_id,product_id,available,reserved,reorder_point) values ($1,$2,$3,$4,$5,$6) on conflict (tenant_id,node_id,product_id) do update set available = excluded.available,reorder_point = excluded.reorder_point,version = fulfillment_node_inventory.version + 1,updated_at = now() returning node_id as "nodeId",product_id as "productId",available,reserved,reorder_point as "reorderPoint",version,updated_at as "updatedAt"`, [req.context.tenantId,req.params.nodeId,req.params.productId,quantity,Number(req.body.reserved || 0),Number(req.body.reorderPoint || 0)]);
+  if (req.body.variantId) {
+    const variant = await query(`select id from product_variants where id = $1 and tenant_id = $2 and universe_id = $3 and product_id = $4 and status = 'active'`, [req.body.variantId,req.context.tenantId,req.context.universeId,req.params.productId]);
+    if (!variant.rowCount) throw new HttpError(422,'Variant does not belong to this product','variant_product_mismatch');
+  }
+  const result = await query(`insert into fulfillment_node_inventory (tenant_id,node_id,product_id,variant_id,available,reserved,reorder_point) values ($1,$2,$3,$4,$5,$6,$7) on conflict (tenant_id,node_id,product_id,(coalesce(variant_id,'00000000-0000-0000-0000-000000000000'::uuid))) do update set available = excluded.available,reorder_point = excluded.reorder_point,version = fulfillment_node_inventory.version + 1,updated_at = now() returning node_id as "nodeId",product_id as "productId",variant_id as "variantId",available,reserved,reorder_point as "reorderPoint",version,updated_at as "updatedAt"`, [req.context.tenantId,req.params.nodeId,req.params.productId,req.body.variantId || null,quantity,Number(req.body.reserved || 0),Number(req.body.reorderPoint || 0)]);
   res.json({data:result.rows[0]});
 }));
 
@@ -1204,6 +1407,212 @@ app.put('/api/admin/catalog/product-types/:key', requireAuth, requireRole('admin
   res.json({data:result.rows[0]});
 }));
 
+app.get('/api/catalog/products/:id/identifiers', asyncRoute(async (req, res) => {
+  const result = await query(`select identifier_type as "identifierType",identifier_value as "identifierValue",is_primary as "isPrimary",source,verified,metadata from catalog_identifiers where tenant_id = $1 and universe_id = $2 and (product_id = $3 or product_id is null and variant_id in (select id from product_variants where product_id = $3)) order by is_primary desc,identifier_type`, [req.context.tenantId,req.context.universeId,req.params.id]);
+  res.json({data:result.rows});
+}));
+
+app.get('/api/admin/catalog/taxonomy/attributes', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select id,universe_id as "universeId",category_id as "categoryId",product_type_key as "productTypeKey",attribute_key as "attributeKey",display_name as "displayName",data_type as "dataType",unit_dimension as "unitDimension",allowed_values as "allowedValues",validation,localized,required,searchable,facetable,version,status from taxonomy_attribute_definitions where tenant_id = $1 and (universe_id = $2 or universe_id is null) and ($3::uuid is null or category_id = $3) and ($4::text is null or product_type_key = $4) order by attribute_key`, [req.context.tenantId,req.context.universeId,req.query.categoryId || null,req.query.productTypeKey || null]);
+  res.json({data:result.rows});
+}));
+
+app.put('/api/admin/catalog/taxonomy/attributes/:key', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body,['displayName','dataType']);
+  if (!/^[a-z][a-z0-9_.-]{1,80}$/.test(req.params.key) || !['string','number','integer','boolean','array','object','enum'].includes(req.body.dataType)) throw new HttpError(400,'Invalid taxonomy attribute definition','taxonomy_attribute_validation_error');
+  const result = await query(`insert into taxonomy_attribute_definitions (tenant_id,universe_id,category_id,product_type_key,attribute_key,display_name,data_type,unit_dimension,allowed_values,validation,localized,required,searchable,facetable,status) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) on conflict (tenant_id,universe_id,category_id,product_type_key,attribute_key) do update set display_name = excluded.display_name,data_type = excluded.data_type,unit_dimension = excluded.unit_dimension,allowed_values = excluded.allowed_values,validation = excluded.validation,localized = excluded.localized,required = excluded.required,searchable = excluded.searchable,facetable = excluded.facetable,status = excluded.status,version = taxonomy_attribute_definitions.version + 1,updated_at = now() returning id,universe_id as "universeId",category_id as "categoryId",product_type_key as "productTypeKey",attribute_key as "attributeKey",display_name as "displayName",data_type as "dataType",unit_dimension as "unitDimension",allowed_values as "allowedValues",validation,localized,required,searchable,facetable,version,status`, [req.context.tenantId,req.body.universeId || req.context.universeId,req.body.categoryId || null,req.body.productTypeKey || null,req.params.key,req.body.displayName,req.body.dataType,req.body.unitDimension || null,req.body.allowedValues || [],req.body.validation || {},Boolean(req.body.localized),Boolean(req.body.required),Boolean(req.body.searchable),Boolean(req.body.facetable),req.body.status || 'active']);
+  await query(`insert into audit_events (tenant_id,actor_id,action,resource_type,resource_id,metadata) values ($1,$2,'taxonomy.attribute.updated','taxonomy_attribute',$3,$4)`, [req.context.tenantId,req.user.sub,result.rows[0].id,{attributeKey:req.params.key,version:result.rows[0].version}]);
+  res.json({data:result.rows[0]});
+}));
+
+app.put('/api/admin/catalog/products/:productId/identifiers', requireAuth, requireRole('seller','admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body,['identifierType','identifierValue']);
+  const product = await query(`select p.id from products p left join seller_profiles s on s.id = p.seller_id where p.id = $1 and p.tenant_id = $2 and p.universe_id = $3 and ($4 in ('admin','owner') or s.user_id = $5)`, [req.params.productId,req.context.tenantId,req.context.universeId,req.user.role,req.user.sub]);
+  if (!product.rowCount) throw new HttpError(404,'Product was not found for this seller','product_not_found');
+  const variant = req.body.variantId ? await query(`select id from product_variants where id = $1 and product_id = $2 and tenant_id = $3 and universe_id = $4`, [req.body.variantId,req.params.productId,req.context.tenantId,req.context.universeId]) : null;
+  if (req.body.variantId && !variant.rowCount) throw new HttpError(422,'Variant does not belong to this product','variant_product_mismatch');
+  const result = await query(`insert into catalog_identifiers (tenant_id,universe_id,product_id,variant_id,identifier_type,identifier_value,is_primary,source,verified,metadata) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict (tenant_id,universe_id,identifier_type,identifier_value) do update set product_id = excluded.product_id,variant_id = excluded.variant_id,is_primary = excluded.is_primary,source = excluded.source,verified = excluded.verified,metadata = excluded.metadata,updated_at = now() returning id,product_id as "productId",variant_id as "variantId",identifier_type as "identifierType",identifier_value as "identifierValue",is_primary as "isPrimary",source,verified,metadata`, [req.context.tenantId,req.context.universeId,req.params.productId,req.body.variantId || null,req.body.identifierType.toUpperCase(),String(req.body.identifierValue).trim(),Boolean(req.body.isPrimary),req.body.source || 'merchant',Boolean(req.body.verified),req.body.metadata || {}]);
+  res.json({data:result.rows[0]});
+}));
+
+app.get('/api/admin/catalog/publications', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select id,product_id as "productId",region_key as "regionKey",country_code as "countryCode",channel,status,effective_from as "effectiveFrom",effective_until as "effectiveUntil",reason,metadata from catalog_publications where tenant_id = $1 and universe_id = $2 order by updated_at desc limit 500`, [req.context.tenantId,req.context.universeId]);
+  res.json({data:result.rows});
+}));
+
+app.put('/api/admin/catalog/products/:productId/publication', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body,['status']);
+  if (!['draft','published','unpublished','blocked'].includes(req.body.status)) throw new HttpError(400,'Invalid catalog publication status','invalid_publication_status');
+  const result = await query(`insert into catalog_publications (tenant_id,universe_id,product_id,region_key,country_code,channel,status,effective_from,effective_until,reason,metadata) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) on conflict (tenant_id,universe_id,product_id,(coalesce(region_key,'')),(coalesce(country_code,'')),(coalesce(channel,''))) do update set status = excluded.status,effective_from = excluded.effective_from,effective_until = excluded.effective_until,reason = excluded.reason,metadata = excluded.metadata,updated_at = now() returning id,product_id as "productId",region_key as "regionKey",country_code as "countryCode",channel,status,effective_from as "effectiveFrom",effective_until as "effectiveUntil",reason,metadata`, [req.context.tenantId,req.context.universeId,req.params.productId,req.body.regionKey || null,req.body.countryCode || null,req.body.channel || null,req.body.status,req.body.effectiveFrom || new Date().toISOString(),req.body.effectiveUntil || null,req.body.reason || null,req.body.metadata || {}]);
+  res.json({data:result.rows[0]});
+}));
+
+app.get('/api/admin/catalog/quality-issues', requireAuth, requireRole('admin','owner','support'), asyncRoute(async (req, res) => {
+  const result = await query(`select id,product_id as "productId",variant_id as "variantId",issue_key as "issueKey",severity,status,field_path as "fieldPath",message,evidence,resolved_by as "resolvedBy",resolved_at as "resolvedAt",created_at as "createdAt" from catalog_quality_issues where tenant_id = $1 and universe_id = $2 and ($3::text is null or status = $3) order by case severity when 'critical' then 0 when 'error' then 1 when 'warning' then 2 else 3 end,created_at desc limit 500`, [req.context.tenantId,req.context.universeId,req.query.status || null]);
+  res.json({data:result.rows});
+}));
+
+app.post('/api/admin/catalog/products/:productId/quality-check', requireAuth, requireRole('admin','owner','seller'), asyncRoute(async (req, res) => {
+  const product = await query(`select p.*,count(distinct v.id)::int as variant_count from products p left join product_variants v on v.product_id = p.id and v.status = 'active' where p.id = $1 and p.tenant_id = $2 and p.universe_id = $3 group by p.id`, [req.params.productId,req.context.tenantId,req.context.universeId]);
+  if (!product.rowCount) throw new HttpError(404,'Product was not found','product_not_found');
+  const row = product.rows[0];
+  if (req.user.role === 'seller') {
+    const owner = await query(`select 1 from seller_profiles where id = $1 and tenant_id = $2 and user_id = $3`, [row.seller_id,req.context.tenantId,req.user.sub]);
+    if (!owner.rowCount) throw new HttpError(403,'You cannot quality-check this product','product_forbidden');
+  }
+  const issues = [];
+  if (!row.brand) issues.push(['missing_brand','warning','brand','Brand is missing']);
+  if (!row.description || row.description.length < 20) issues.push(['short_description','warning','description','Description should contain at least 20 characters']);
+  if (!row.media || !Array.isArray(row.media) || !row.media.length) issues.push(['missing_media','error','media','At least one product image is required']);
+  if (!row.tax_code) issues.push(['missing_tax_code','warning','taxCode','Tax code is missing']);
+  if (!Number(row.variant_count) && ['physical','rental','bookable'].includes(row.product_type_key)) issues.push(['missing_variants','info','variants','Product has no active variants']);
+  await query(`delete from catalog_quality_issues where tenant_id = $1 and universe_id = $2 and product_id = $3 and status in ('open','acknowledged')`, [req.context.tenantId,req.context.universeId,req.params.productId]);
+  for (const [issueKey,severity,fieldPath,message] of issues) await query(`insert into catalog_quality_issues (tenant_id,universe_id,product_id,issue_key,severity,field_path,message,evidence) values ($1,$2,$3,$4,$5,$6,$7,$8)`, [req.context.tenantId,req.context.universeId,req.params.productId,issueKey,severity,fieldPath,message,{check:'catalog_quality_v1'}]);
+  res.json({data:{productId:req.params.productId,score:Math.max(0,100 - issues.reduce((score,issue) => score + (issue[1] === 'error' ? 25 : issue[1] === 'warning' ? 10 : 3),0)),issues:issues.map(issue => ({issueKey:issue[0],severity:issue[1],fieldPath:issue[2],message:issue[3]}))}});
+}));
+
+app.post('/api/admin/catalog/quality-issues/:id/transition', requireAuth, requireRole('admin','owner','support'), asyncRoute(async (req, res) => {
+  requireBody(req.body,['status']);
+  if (!['acknowledged','resolved','waived','open'].includes(req.body.status)) throw new HttpError(400,'Invalid quality issue status','invalid_quality_status');
+  const result = await query(`update catalog_quality_issues set status = $1,resolved_by = case when $1 in ('resolved','waived') then $2 else null end,resolved_at = case when $1 in ('resolved','waived') then now() else null end,evidence = evidence || $3::jsonb,updated_at = now() where id = $4 and tenant_id = $5 and universe_id = $6 returning id,status,resolved_by as "resolvedBy",resolved_at as "resolvedAt",evidence`, [req.body.status,req.user.sub,JSON.stringify(req.body.evidence || {}),req.params.id,req.context.tenantId,req.context.universeId]);
+  if (!result.rowCount) throw new HttpError(404,'Quality issue was not found','quality_issue_not_found');
+  res.json({data:result.rows[0]});
+}));
+
+app.post('/api/admin/catalog/moderation-reviews', requireAuth, requireRole('admin','owner','support'), asyncRoute(async (req, res) => {
+  requireBody(req.body,['productId']);
+  const result = await query(`insert into catalog_moderation_reviews (tenant_id,universe_id,product_id,variant_id,review_type,evidence) values ($1,$2,$3,$4,$5,$6) returning id,product_id as "productId",variant_id as "variantId",review_type as "reviewType",status,evidence,created_at as "createdAt"`, [req.context.tenantId,req.context.universeId,req.body.productId,req.body.variantId || null,req.body.reviewType || 'catalog',req.body.evidence || {}]);
+  res.status(201).json({data:result.rows[0]});
+}));
+
+app.post('/api/admin/catalog/moderation-reviews/:id/transition', requireAuth, requireRole('admin','owner','support'), asyncRoute(async (req, res) => {
+  requireBody(req.body,['status']);
+  if (!['approved','rejected','escalated','pending'].includes(req.body.status)) throw new HttpError(400,'Invalid moderation status','invalid_moderation_status');
+  const result = await withTenant(req.context.tenantId, async client => {
+    const review = await client.query(`update catalog_moderation_reviews set status = $1,reviewer_id = $2,decision = decision || $3::jsonb,updated_at = now() where id = $4 and tenant_id = $5 and universe_id = $6 returning id,product_id as "productId",status,decision`, [req.body.status,req.user.sub,JSON.stringify(req.body.decision || {}),req.params.id,req.context.tenantId,req.context.universeId]);
+    if (!review.rowCount) throw new HttpError(404,'Moderation review was not found','moderation_review_not_found');
+    if (req.body.status === 'rejected') await client.query(`update products set status = 'paused',updated_at = now() where id = $1 and tenant_id = $2 and universe_id = $3`, [review.rows[0].productId,req.context.tenantId,req.context.universeId]);
+    if (req.body.status === 'approved') await client.query(`update products set status = 'active',updated_at = now() where id = $1 and tenant_id = $2 and universe_id = $3 and status = 'paused'`, [review.rows[0].productId,req.context.tenantId,req.context.universeId]);
+    return review.rows[0];
+  });
+  res.json({data:result});
+}));
+
+app.get('/api/admin/catalog/imports', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select id,source,format,status,total_records as "totalRecords",processed_records as "processedRecords",succeeded_records as "succeededRecords",failed_records as "failedRecords",options,errors,created_at as "createdAt",updated_at as "updatedAt",completed_at as "completedAt" from catalog_import_jobs where tenant_id = $1 and universe_id = $2 order by created_at desc limit 100`, [req.context.tenantId,req.context.universeId]);
+  res.json({data:result.rows});
+}));
+
+app.get('/api/admin/catalog/imports/:id', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const job = await query(`select id,source,format,status,total_records as "totalRecords",processed_records as "processedRecords",succeeded_records as "succeededRecords",failed_records as "failedRecords",options,errors,created_at as "createdAt",updated_at as "updatedAt",completed_at as "completedAt" from catalog_import_jobs where id = $1 and tenant_id = $2 and universe_id = $3`, [req.params.id,req.context.tenantId,req.context.universeId]);
+  if (!job.rowCount) throw new HttpError(404,'Catalog import job was not found','catalog_import_not_found');
+  const records = await query(`select record_number as "recordNumber",external_key as "externalKey",status,payload,product_id as "productId",error,processed_at as "processedAt" from catalog_import_records where job_id = $1 order by record_number`, [req.params.id]);
+  res.json({data:{...job.rows[0],records:records.rows}});
+}));
+
+app.post('/api/admin/catalog/imports', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  if (!Array.isArray(req.body.records) || !req.body.records.length) throw new HttpError(400,'records must be a non-empty array','catalog_import_validation_error');
+  if (req.body.records.length > 1000) throw new HttpError(413,'A single import is limited to 1000 records','catalog_import_too_large');
+  const created = await query(`insert into catalog_import_jobs (tenant_id,universe_id,source,format,status,total_records,options,created_by) values ($1,$2,$3,$4,'processing',$5,$6,$7) returning id`, [req.context.tenantId,req.context.universeId,req.body.source || 'admin',req.body.format || 'json',req.body.records.length,req.body.options || {},req.user.sub]);
+    const jobId = created.rows[0].id; let succeeded = 0; let failed = 0; const errors = [];
+    for (const [index,payload] of req.body.records.entries()) {
+      const recordNumber = index + 1; const externalKey = payload?.externalKey || payload?.sku || null;
+      await query(`insert into catalog_import_records (job_id,record_number,external_key,payload,status) values ($1,$2,$3,$4,'processing')`, [jobId,recordNumber,externalKey,payload || {}]);
+      try {
+        const createdProduct = await createCatalogProduct(req.context,{...payload,attributes:payload.attributes || {}},req.user);
+        await query(`update catalog_import_records set status = 'succeeded',product_id = $2,processed_at = now() where job_id = $1 and record_number = $3`, [jobId,createdProduct.id,recordNumber]);
+        succeeded += 1;
+      } catch (error) {
+        failed += 1; const detail = {recordNumber,code:error.code || 'import_record_failed',message:error.message}; errors.push(detail);
+        await query(`update catalog_import_records set status = 'failed',error = $2,processed_at = now() where job_id = $1 and record_number = $3`, [jobId,detail,recordNumber]);
+      }
+      await query(`update catalog_import_jobs set processed_records = $2,succeeded_records = $3,failed_records = $4 where id = $1`, [jobId,index + 1,succeeded,failed]);
+    }
+    const status = failed && !succeeded ? 'failed' : 'completed';
+    const updated = await query(`update catalog_import_jobs set status = $2,errors = $3,completed_at = now(),updated_at = now() where id = $1 returning id,source,format,status,total_records as "totalRecords",processed_records as "processedRecords",succeeded_records as "succeededRecords",failed_records as "failedRecords",errors,completed_at as "completedAt"`, [jobId,status,errors]);
+    const job = updated.rows[0];
+  res.status(202).json({data:job});
+}));
+
+app.get('/api/admin/catalog/units', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select unit_key as "unitKey",universe_id as "universeId",dimension,symbol,display_name as "displayName",base_unit_key as "baseUnitKey",to_base_factor as "toBaseFactor",decimal_places as "decimalPlaces",version,enabled from unit_definitions where tenant_id = $1 and (universe_id = $2 or universe_id is null) order by dimension,unit_key`, [req.context.tenantId,req.context.universeId]);
+  res.json({data:result.rows.map(row => ({...row,toBaseFactor:Number(row.toBaseFactor)}))});
+}));
+
+app.get('/api/catalog/locales', asyncRoute(async (req, res) => {
+  const result = await query(`select locale,display_name as "displayName",direction,translation_config as "translationConfig",version from locale_definitions where tenant_id = $1 and (universe_id = $2 or universe_id is null) and enabled = true order by locale`, [req.context.tenantId,req.context.universeId]);
+  res.json({data:result.rows});
+}));
+
+app.get('/api/admin/catalog/locales', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select locale,universe_id as "universeId",display_name as "displayName",direction,translation_config as "translationConfig",version,enabled from locale_definitions where tenant_id = $1 and (universe_id = $2 or universe_id is null) order by locale`, [req.context.tenantId,req.context.universeId]);
+  res.json({data:result.rows});
+}));
+
+app.put('/api/admin/catalog/locales/:locale', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body,['displayName']);
+  if (!/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{2,8})*$/.test(req.params.locale) || !['ltr','rtl'].includes(req.body.direction || 'ltr')) throw new HttpError(400,'Invalid locale definition','locale_validation_error');
+  const result = await query(`insert into locale_definitions (tenant_id,universe_id,locale,display_name,direction,translation_config,enabled) values ($1,$2,$3,$4,$5,$6,$7) on conflict (tenant_id,universe_id,locale) do update set display_name = excluded.display_name,direction = excluded.direction,translation_config = excluded.translation_config,enabled = excluded.enabled,version = locale_definitions.version + 1 returning locale,universe_id as "universeId",display_name as "displayName",direction,translation_config as "translationConfig",version,enabled`, [req.context.tenantId,req.body.universeId || req.context.universeId,req.params.locale,req.body.displayName,req.body.direction || 'ltr',req.body.translationConfig || {},req.body.enabled !== false]);
+  await query(`insert into audit_events (tenant_id,actor_id,action,resource_type,resource_id,metadata) values ($1,$2,'locale.updated','locale_definition',$3,$4)`, [req.context.tenantId,req.user.sub,req.params.locale,{version:result.rows[0].version}]);
+  res.json({data:result.rows[0]});
+}));
+
+app.put('/api/admin/catalog/units/:key', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['dimension','symbol','displayName','baseUnitKey','toBaseFactor']);
+  if (!/^[a-z][a-z0-9_.-]{1,60}$/.test(req.params.key) || !Number.isFinite(Number(req.body.toBaseFactor)) || Number(req.body.toBaseFactor) <= 0) throw new HttpError(400, 'Invalid unit definition', 'unit_validation_error');
+  const result = await query(`insert into unit_definitions (tenant_id,universe_id,unit_key,dimension,symbol,display_name,base_unit_key,to_base_factor,decimal_places,enabled) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict (tenant_id,universe_id,unit_key) do update set dimension = excluded.dimension,symbol = excluded.symbol,display_name = excluded.display_name,base_unit_key = excluded.base_unit_key,to_base_factor = excluded.to_base_factor,decimal_places = excluded.decimal_places,enabled = excluded.enabled,version = unit_definitions.version + 1 returning unit_key as "unitKey",universe_id as "universeId",dimension,symbol,display_name as "displayName",base_unit_key as "baseUnitKey",to_base_factor as "toBaseFactor",decimal_places as "decimalPlaces",version,enabled`, [req.context.tenantId,req.body.universeId || req.context.universeId,req.params.key,req.body.dimension,req.body.symbol,req.body.displayName,req.body.baseUnitKey,req.body.toBaseFactor,Number(req.body.decimalPlaces ?? 3),req.body.enabled !== false]);
+  await query(`insert into audit_events (tenant_id,actor_id,action,resource_type,resource_id,metadata) values ($1,$2,'unit.updated','unit_definition',$3,$4)`, [req.context.tenantId,req.user.sub,req.params.key,{version:result.rows[0].version}]);
+  res.json({data:{...result.rows[0],toBaseFactor:Number(result.rows[0].toBaseFactor)}});
+}));
+
+app.get('/api/admin/catalog/currencies', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select currency_code as "currencyCode",universe_id as "universeId",display_name as "displayName",symbol,decimal_places as "decimalPlaces",version,enabled from currency_definitions where tenant_id = $1 and (universe_id = $2 or universe_id is null) order by currency_code`, [req.context.tenantId,req.context.universeId]);
+  res.json({data:result.rows});
+}));
+
+app.put('/api/admin/catalog/currencies/:code', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['displayName','decimalPlaces']);
+  if (!/^[A-Z]{3}$/.test(req.params.code) || !Number.isInteger(Number(req.body.decimalPlaces)) || Number(req.body.decimalPlaces) < 0 || Number(req.body.decimalPlaces) > 6) throw new HttpError(400, 'Invalid currency definition', 'currency_validation_error');
+  const result = await query(`insert into currency_definitions (tenant_id,universe_id,currency_code,display_name,symbol,decimal_places,enabled) values ($1,$2,$3,$4,$5,$6,$7) on conflict (tenant_id,universe_id,currency_code) do update set display_name = excluded.display_name,symbol = excluded.symbol,decimal_places = excluded.decimal_places,enabled = excluded.enabled,version = currency_definitions.version + 1 returning currency_code as "currencyCode",universe_id as "universeId",display_name as "displayName",symbol,decimal_places as "decimalPlaces",version,enabled`, [req.context.tenantId,req.body.universeId || req.context.universeId,req.params.code,req.body.displayName,req.body.symbol || req.params.code,req.body.decimalPlaces,req.body.enabled !== false]);
+  await query(`insert into audit_events (tenant_id,actor_id,action,resource_type,resource_id,metadata) values ($1,$2,'currency.updated','currency_definition',$3,$4)`, [req.context.tenantId,req.user.sub,req.params.code,{version:result.rows[0].version}]);
+  res.json({data:result.rows[0]});
+}));
+
+app.get('/api/admin/catalog/fx-rates', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select id,universe_id as "universeId",from_currency as "fromCurrency",to_currency as "toCurrency",rate,effective_from as "effectiveFrom",effective_until as "effectiveUntil",source from fx_rates where tenant_id = $1 and (universe_id = $2 or universe_id is null) order by effective_from desc,from_currency,to_currency limit $3`, [req.context.tenantId,req.context.universeId,Math.min(1000,Math.max(1,Number(req.query.limit || 100)))]);
+  res.json({data:result.rows.map(row => ({...row,rate:Number(row.rate)}))});
+}));
+
+app.put('/api/admin/catalog/fx-rates/:from/:to', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['rate']);
+  if (!/^[A-Z]{3}$/.test(req.params.from) || !/^[A-Z]{3}$/.test(req.params.to) || !Number.isFinite(Number(req.body.rate)) || Number(req.body.rate) <= 0) throw new HttpError(400, 'Invalid FX rate', 'fx_rate_validation_error');
+  const result = await query(`insert into fx_rates (tenant_id,universe_id,from_currency,to_currency,rate,effective_from,effective_until,source) values ($1,$2,$3,$4,$5,$6,$7,$8) returning id,universe_id as "universeId",from_currency as "fromCurrency",to_currency as "toCurrency",rate,effective_from as "effectiveFrom",effective_until as "effectiveUntil",source`, [req.context.tenantId,req.body.universeId || req.context.universeId,req.params.from,req.params.to,req.body.rate,req.body.effectiveFrom || new Date().toISOString(),req.body.effectiveUntil || null,req.body.source || 'admin']);
+  await query(`insert into audit_events (tenant_id,actor_id,action,resource_type,resource_id,metadata) values ($1,$2,'fx_rate.created','fx_rate',$3,$4)`, [req.context.tenantId,req.user.sub,result.rows[0].id,{from:req.params.from,to:req.params.to}]);
+  res.status(201).json({data:{...result.rows[0],rate:Number(result.rows[0].rate)}});
+}));
+
+app.get('/api/admin/catalog/price-books', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  const result = await query(`select id,price_book_key as "priceBookKey",universe_id as "universeId",currency,locale,channel,region_key as "regionKey",country_code as "countryCode",status,effective_from as "effectiveFrom",effective_until as "effectiveUntil" from price_books where tenant_id = $1 and (universe_id = $2 or universe_id is null) order by price_book_key,effective_from desc`, [req.context.tenantId,req.context.universeId]);
+  res.json({data:result.rows});
+}));
+
+app.put('/api/admin/catalog/price-books/:key', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['currency']);
+  if (!/^[a-z][a-z0-9_.-]{1,80}$/.test(req.params.key) || !/^[A-Z]{3}$/.test(req.body.currency)) throw new HttpError(400, 'Invalid price book definition', 'price_book_validation_error');
+  const result = await query(`insert into price_books (tenant_id,universe_id,price_book_key,currency,locale,channel,region_key,country_code,status,effective_from,effective_until) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) on conflict (tenant_id,universe_id,price_book_key,effective_from) do update set currency = excluded.currency,locale = excluded.locale,channel = excluded.channel,region_key = excluded.region_key,country_code = excluded.country_code,status = excluded.status,effective_until = excluded.effective_until returning id,price_book_key as "priceBookKey",universe_id as "universeId",currency,locale,channel,region_key as "regionKey",country_code as "countryCode",status,effective_from as "effectiveFrom",effective_until as "effectiveUntil"`, [req.context.tenantId,req.body.universeId || req.context.universeId,req.params.key,req.body.currency,req.body.locale || null,req.body.channel || null,req.body.regionKey || null,req.body.countryCode || null,req.body.status || 'active',req.body.effectiveFrom || new Date().toISOString(),req.body.effectiveUntil || null]);
+  await query(`insert into audit_events (tenant_id,actor_id,action,resource_type,resource_id,metadata) values ($1,$2,'price_book.updated','price_book',$3,$4)`, [req.context.tenantId,req.user.sub,result.rows[0].id,{priceBookKey:req.params.key}]);
+  res.json({data:result.rows[0]});
+}));
+
+app.put('/api/admin/catalog/price-books/:key/entries', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
+  requireBody(req.body, ['productId','price']);
+  const book = await query(`select id from price_books where tenant_id = $1 and price_book_key = $2 and (universe_id = $3 or universe_id is null) and status = 'active' order by case when universe_id = $3 then 0 else 1 end,effective_from desc limit 1`, [req.context.tenantId,req.params.key,req.context.universeId]);
+  if (!book.rowCount) throw new HttpError(404, 'Price book was not found', 'price_book_not_found');
+  if (!Number.isFinite(Number(req.body.price)) || Number(req.body.price) < 0) throw new HttpError(400, 'Price must be a non-negative number', 'price_validation_error');
+  const result = await query(`insert into price_book_entries (tenant_id,price_book_id,product_id,variant_id,price,compare_at_price,min_quantity) values ($1,$2,$3,$4,$5,$6,$7) on conflict (price_book_id,product_id,(coalesce(variant_id,'00000000-0000-0000-0000-000000000000'::uuid)),min_quantity) do update set price = excluded.price,compare_at_price = excluded.compare_at_price returning id,price_book_id as "priceBookId",product_id as "productId",variant_id as "variantId",price,compare_at_price as "compareAtPrice",min_quantity as "minQuantity"`, [req.context.tenantId,book.rows[0].id,req.body.productId,req.body.variantId || null,req.body.price,req.body.compareAtPrice ?? null,Number(req.body.minQuantity || 1)]);
+  res.json({data:{...result.rows[0],price:Number(result.rows[0].price),compareAtPrice:result.rows[0].compareAtPrice === null ? null : Number(result.rows[0].compareAtPrice)}});
+}));
+
 // Storage resources are the portable equivalent of an administrator-created
 // table. Each adapter decides whether it materializes the definition as rows,
 // documents, keys, vertices, or indexed records.
@@ -1275,6 +1684,7 @@ if (fs.existsSync(frontendPath)) {
 }
 
 app.use((error, req, res, _next) => {
+  if (req.method === 'POST' && req.path === '/api/orders' && req.user?.sub && req.context?.tenantId && req.get('idempotency-key')) query(`update idempotency_keys set status = 'failed',updated_at = now() where tenant_id = $1 and user_id = $2 and key = $3 and status = 'processing'`, [req.context.tenantId,req.user.sub,req.get('idempotency-key')]).catch(() => {});
   const databaseUnavailable = ['ECONNREFUSED','ECONNRESET','08001','08003','57P01'].includes(error.code);
   const status = error.status || (databaseUnavailable ? 503 : error.code === '23505' ? 409 : 500);
   if (status >= 500) console.error(`[${req.requestId}]`, error);

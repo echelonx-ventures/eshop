@@ -40,4 +40,5 @@ export function assertProductionConfig() {
   if (config.storageAdapter === 'postgres' && (config.databaseUrl.includes('development-only') || config.databaseUrl.includes('marketly:marketly@'))) throw new Error('DATABASE_URL must point to a configured production database');
   if (config.corsOrigin === '*') throw new Error('CORS_ORIGIN cannot be wildcard in production');
   if (config.providerEncryptionKey.length < 32) throw new Error('PROVIDER_ENCRYPTION_KEY must be at least 32 characters in production');
+  if (!config.metricsToken || config.metricsToken.length < 32) throw new Error('METRICS_TOKEN must be at least 32 characters in production');
 }

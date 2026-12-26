@@ -20,7 +20,7 @@ async function assertSellerOwnership(context, actor, product) {
 
 export async function listVariants(context, productId) {
   await resolveProduct(context, productId);
-  const result = await query(`select id,sku,barcode,title,options,media,attributes,price,currency,status,created_at as "createdAt",updated_at as "updatedAt" from product_variants where tenant_id = $1 and universe_id = $2 and product_id = $3 and status <> 'archived' order by created_at`, [context.tenantId, context.universeId, productId]);
+  const result = await query(`select v.id,v.sku,v.barcode,coalesce(vl.title,v.title) as title,v.options,vl.options as "localizedOptions",v.media,v.attributes,v.price,v.currency,v.status,v.created_at as "createdAt",v.updated_at as "updatedAt" from product_variants v left join variant_localizations vl on vl.tenant_id = v.tenant_id and vl.universe_id = v.universe_id and vl.variant_id = v.id and vl.locale = $4 where v.tenant_id = $1 and v.universe_id = $2 and v.product_id = $3 and v.status <> 'archived' order by v.created_at`, [context.tenantId, context.universeId, productId, context.locale]);
   return result.rows.map(row => ({...row,price:money(row.price)}));
 }
 
