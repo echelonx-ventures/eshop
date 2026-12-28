@@ -1200,6 +1200,7 @@ create table if not exists command_executions (
 
 create table if not exists configuration_entries (
   id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
   scope_type text not null check (scope_type in ('platform','tenant','universe','country','region','channel','user')),
   scope_key text not null,
   namespace text not null,
@@ -1210,9 +1211,10 @@ create table if not exists configuration_entries (
   effective_until timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  unique (scope_type, scope_key, namespace, config_key)
+  unique (tenant_id, scope_type, scope_key, namespace, config_key)
 );
-create index if not exists configuration_resolution_idx on configuration_entries (namespace, config_key, scope_type, scope_key, effective_from);
+create index if not exists configuration_resolution_idx on configuration_entries (tenant_id, namespace, config_key, scope_type, scope_key, effective_from);
+alter table configuration_entries add column if not exists tenant_id text references tenants(id) on delete cascade;
 
 create table if not exists platform_controls (
   id uuid primary key default gen_random_uuid(),

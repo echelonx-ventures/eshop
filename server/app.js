@@ -1192,13 +1192,14 @@ app.put('/api/admin/runtime-config/:namespace/:key', requireAuth, requireRole('a
 }));
 
 app.get('/api/admin/configuration/:namespace/:key', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
-  const result = await query(`select id,scope_type as "scopeType",scope_key as "scopeKey",namespace,config_key as "key",value,version,effective_from as "effectiveFrom",effective_until as "effectiveUntil" from configuration_entries where namespace = $1 and config_key = $2 order by scope_type,scope_key`, [req.params.namespace, req.params.key]);
+  const result = await query(`select id,scope_type as "scopeType",scope_key as "scopeKey",namespace,config_key as "key",value,version,effective_from as "effectiveFrom",effective_until as "effectiveUntil" from configuration_entries where tenant_id = $3 and namespace = $1 and config_key = $2 order by scope_type,scope_key`, [req.params.namespace, req.params.key, req.context.tenantId]);
   res.json({data:result.rows});
 }));
 
 app.put('/api/admin/configuration/:namespace/:key', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
   requireBody(req.body, ['scopeType','scopeKey','value']);
-  const result = await query(`insert into configuration_entries (scope_type,scope_key,namespace,config_key,value,effective_until) values ($1,$2,$3,$4,$5,$6) on conflict (scope_type,scope_key,namespace,config_key) do update set value = excluded.value,version = configuration_entries.version + 1,effective_until = excluded.effective_until returning id,scope_type as "scopeType",scope_key as "scopeKey",namespace,config_key as "key",value,version,effective_from as "effectiveFrom",effective_until as "effectiveUntil"`, [req.body.scopeType, req.body.scopeKey, req.params.namespace, req.params.key, req.body.value, req.body.effectiveUntil || null]);
+  if (req.body.scopeType === 'tenant' && req.body.scopeKey !== req.context.tenantId) throw new HttpError(403, 'Tenant-scoped configuration can only be written for the current tenant', 'configuration_scope_forbidden');
+  const result = await query(`insert into configuration_entries (tenant_id,scope_type,scope_key,namespace,config_key,value,effective_until) values ($1,$2,$3,$4,$5,$6,$7) on conflict (tenant_id,scope_type,scope_key,namespace,config_key) do update set value = excluded.value,version = configuration_entries.version + 1,effective_until = excluded.effective_until returning id,scope_type as "scopeType",scope_key as "scopeKey",namespace,config_key as "key",value,version,effective_from as "effectiveFrom",effective_until as "effectiveUntil"`, [req.context.tenantId, req.body.scopeType, req.body.scopeKey, req.params.namespace, req.params.key, req.body.value, req.body.effectiveUntil || null]);
   await query(`insert into audit_events (tenant_id,actor_id,action,resource_type,resource_id,metadata) values ($1,$2,'configuration.updated','configuration',$3,$4)`, [req.context.tenantId, req.user.sub, result.rows[0].id, {scopeType:req.body.scopeType,scopeKey:req.body.scopeKey,namespace:req.params.namespace,key:req.params.key}]);
   res.json({data:result.rows[0]});
 }));
@@ -1378,7 +1379,8 @@ app.get('/api/admin/experience', requireAuth, requireRole('admin','owner'), asyn
 
 app.put('/api/admin/experience', requireAuth, requireRole('admin','owner'), asyncRoute(async (req, res) => {
   requireBody(req.body, ['scopeType','scopeKey','value']);
-  const result = await query(`insert into configuration_entries (scope_type,scope_key,namespace,config_key,value) values ($1,$2,'experience','default',$3) on conflict (scope_type,scope_key,namespace,config_key) do update set value = excluded.value,version = configuration_entries.version + 1 returning id,scope_type as "scopeType",scope_key as "scopeKey",value,version`, [req.body.scopeType, req.body.scopeKey, req.body.value]);
+  if (req.body.scopeType === 'tenant' && req.body.scopeKey !== req.context.tenantId) throw new HttpError(403, 'Tenant-scoped configuration can only be written for the current tenant', 'configuration_scope_forbidden');
+  const result = await query(`insert into configuration_entries (tenant_id,scope_type,scope_key,namespace,config_key,value) values ($1,$2,$3,'experience','default',$4) on conflict (tenant_id,scope_type,scope_key,namespace,config_key) do update set value = excluded.value,version = configuration_entries.version + 1 returning id,scope_type as "scopeType",scope_key as "scopeKey",value,version`, [req.context.tenantId, req.body.scopeType, req.body.scopeKey, req.body.value]);
   await query(`insert into audit_events (tenant_id,actor_id,action,resource_type,resource_id,metadata) values ($1,$2,'experience.updated','experience',$3,$4)`, [req.context.tenantId, req.user.sub, result.rows[0].id, {scopeType:req.body.scopeType,scopeKey:req.body.scopeKey}]);
   res.json({data:result.rows[0]});
 }));
