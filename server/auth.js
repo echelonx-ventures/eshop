@@ -18,13 +18,15 @@ export async function issueRefreshToken(user, context) {
   return {token:raw, expiresAt};
 }
 
-export function requireAuth(req, _res, next) {
+export async function requireAuth(req, _res, next) {
   try {
     const value = req.header('authorization');
     if (!value?.startsWith('Bearer ')) throw new HttpError(401, 'Authentication required', 'unauthorized');
     const payload = jwt.verify(value.slice(7), config.jwtSecret, {issuer:'marketly-api'});
     if (payload.tenantId !== req.context.tenantId || payload.universeId !== req.context.universeId) throw new HttpError(403, 'Token context does not match this store', 'context_mismatch');
-    req.user = payload;
+    const membership = await repositories.identity.findMembership(payload.sub, req.context.tenantId);
+    if (!membership.rowCount) throw new HttpError(401, 'Account is no longer active in this store', 'membership_inactive');
+    req.user = {...payload, role:membership.rows[0].role, permissions:membership.rows[0].permissions || []};
     req.context.userId = payload.sub;
     next();
   } catch (error) { next(error instanceof HttpError ? error : new HttpError(401, 'Invalid or expired access token', 'unauthorized')); }
@@ -58,4 +60,12 @@ export async function rotateRefreshToken(rawToken, context) {
   await repositories.identity.revokeRefreshToken(stored.id);
   const user = {id:stored.user_id, email:stored.email, role:stored.role};
   return {user, accessToken:issueAccessToken(user, context), refreshToken:await issueRefreshToken(user, context)};
+}
+
+export async function revokeRefreshToken(rawToken, context) {
+  if (!rawToken) return false;
+  const stored = (await repositories.identity.findRefreshToken(hashToken(rawToken), context.tenantId)).rows[0];
+  if (!stored) return false;
+  await repositories.identity.revokeRefreshToken(stored.id);
+  return true;
 }

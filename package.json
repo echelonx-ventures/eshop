@@ -13,8 +13,11 @@
     "db:migrate": "node server/migrate.js",
     "db:seed": "node server/seed.js",
     "worker:outbox": "node server/workers/outbox-dispatcher.js",
+    "worker:vertical": "node server/workers/vertical-worker.js",
     "test:kernel": "node --test server/kernel.test.js server/capabilities.test.js",
     "test:e2e": "node --test server/e2e.test.js",
+    "test:verticals": "node --test server/verticals.e2e.test.js",
+    "test:load": "node scripts/load-check.mjs",
     "check:server": "find server -name '*.js' -print0 | xargs -0 -n1 node --check"
   },
   "devDependencies": {

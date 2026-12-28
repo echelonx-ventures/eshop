@@ -8,3 +8,7 @@ export async function createIntent({connector, payload}) {
 export async function confirmIntent({payload}) {
   return {status:'succeeded', providerReference:`test_charge_${crypto.randomUUID()}`, metadata:{test:true,confirmedAt:new Date().toISOString(),paymentMethod:payload.request?.paymentMethod || 'test_card'}};
 }
+
+export async function refund({payload}) {
+  return {status:'succeeded', providerReference:`test_refund_${crypto.randomUUID()}`, metadata:{test:true,refundedAt:new Date().toISOString(),amount:payload.amount}};
+}

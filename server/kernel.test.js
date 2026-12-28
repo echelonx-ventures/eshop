@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {assertCommandInput, assertTransition} from './registry.js';
 import {manifestConfiguration} from './configuration.js';
 import {validateProductType} from './catalog.js';
@@ -32,6 +33,14 @@ test('state transitions are resolved from the registered machine definition', ()
 test('manifest values are configuration data, not handler constants', () => {
   assert.equal(manifestConfiguration('checkout', 'pricing', {}).freeShippingThreshold, 35);
   assert.equal(manifestConfiguration('pagination', 'defaults', {}).maxPageSize, 100);
+});
+
+test('every configured vertical entity is registered with a schema', async () => {
+  const manifest = JSON.parse(await fs.readFile(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'platform-config.json'), 'utf8'));
+  const entities = new Set((manifest.entityDefinitions || []).map(entity => entity.key));
+  for (const module of manifest.moduleDefinitions || []) for (const entity of module.entities || []) assert.ok(entities.has(entity), `${module.key} references unregistered entity ${entity}`);
+  assert.equal(new Set(manifest.productTypes.map(type => type.key)).size, manifest.productTypes.length);
+  for (const type of manifest.productTypes) assert.ok(type.schema && type.capabilities && type.fulfillmentModes?.length, `${type.key} needs schema, capabilities, and fulfillment modes`);
 });
 
 test('registered product types validate nested attributes and fulfillment modes', () => {

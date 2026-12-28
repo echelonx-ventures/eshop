@@ -24,7 +24,11 @@ export const config = {
   rateLimitWindowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 60000),
   rateLimitMax: Number(process.env.RATE_LIMIT_MAX || 300),
   metricsToken: process.env.METRICS_TOKEN || '',
-  trustProxy: process.env.TRUST_PROXY === 'true'
+  trustProxy: process.env.TRUST_PROXY === 'true',
+  providerTimeoutMs: Number(process.env.PROVIDER_TIMEOUT_MS || 10000),
+  providerRetries: Number(process.env.PROVIDER_RETRIES || 2),
+  providerFailureThreshold: Number(process.env.PROVIDER_FAILURE_THRESHOLD || 5),
+  providerCircuitResetMs: Number(process.env.PROVIDER_CIRCUIT_RESET_MS || 30000)
 };
 
 export function assertProductionConfig() {
@@ -36,4 +40,5 @@ export function assertProductionConfig() {
   if (config.storageAdapter === 'postgres' && (config.databaseUrl.includes('development-only') || config.databaseUrl.includes('marketly:marketly@'))) throw new Error('DATABASE_URL must point to a configured production database');
   if (config.corsOrigin === '*') throw new Error('CORS_ORIGIN cannot be wildcard in production');
   if (config.providerEncryptionKey.length < 32) throw new Error('PROVIDER_ENCRYPTION_KEY must be at least 32 characters in production');
+  if (!config.metricsToken || config.metricsToken.length < 32) throw new Error('METRICS_TOKEN must be at least 32 characters in production');
 }

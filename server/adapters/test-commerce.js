@@ -11,8 +11,9 @@ export async function getQuotes({connector, context, payload}) {
 export async function calculateTax({connector, context, payload}) {
   const config = connector.config || {};
   const rate = Number(config.taxRate ?? 0);
-  const amount = Number((Number(payload.subtotal || 0) * rate).toFixed(2));
-  return {amount,currency:context.currency,rate,jurisdiction:payload.shippingAddress?.country || context.countryCode};
+  const subtotal = Number(payload.subtotal || 0);
+  const amount = Number((payload.taxInclusive ? subtotal - subtotal / (1 + rate || 1) : subtotal * rate).toFixed(2));
+  return {amount,currency:context.currency,rate,inclusive:Boolean(payload.taxInclusive),netAmount:payload.taxInclusive ? Number((subtotal - amount).toFixed(2)) : subtotal,grossAmount:subtotal + (payload.taxInclusive ? 0 : amount),jurisdiction:payload.shippingAddress?.country || context.countryCode};
 }
 
 export async function createShipment({connector, context, payload}) {

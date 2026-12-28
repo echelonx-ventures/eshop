@@ -16,13 +16,22 @@ DATABASE_SSL=true # adapter-specific
 # document, keyvalue, graph, search, and vector adapters use STORAGE_FILE_PATH instead.
 JWT_SECRET=<random secret of at least 32 characters>
 CORS_ORIGIN=https://store.example.com
+METRICS_TOKEN=<random secret of at least 32 characters>
 ```
 
 Optional runtime settings are documented in `.env.example`.
 
-The platform exposes Prometheus-compatible metrics at `/api/metrics`; set `METRICS_TOKEN` to protect the endpoint. Requests are rate-limited by client address using `RATE_LIMIT_WINDOW_MS` and `RATE_LIMIT_MAX`. Provider webhooks are accepted at `/api/webhooks/:serviceType/:connectorKey`, require HMAC signatures by default, and are deduplicated by event ID before entering the durable event/outbox pipeline.
+The platform exposes Prometheus-compatible metrics at `/api/metrics`; production requires a `METRICS_TOKEN` of at least 32 characters. Requests use a PostgreSQL-backed distributed rate limiter, with an in-process fallback only while storage is unavailable. Provider webhooks are accepted at `/api/webhooks/:serviceType/:connectorKey`, require HMAC signatures by default, and are deduplicated by event ID before entering the durable event/outbox pipeline.
 
 Catalog search is available at `/api/catalog/search?q=...` and uses a portal-configured search connector when available, with the PostgreSQL full-text/local catalog fallback otherwise. Recommendations use the same pattern at `/api/recommendations`. Authenticated clients can publish product and business telemetry through `/api/analytics/events`; these events are persisted and dispatched through the platform event/outbox pipeline.
+
+Operational commerce controls include payment refunds (`POST /api/payments/intents/:id/refund`), inventory reservation release on cancellation, fulfillment reservation finalization, provider webhook state projection for payments and shipments, seller settlement and payout APIs, fraud-review queues, and privacy access/erasure request workflows. HTTP/JSON providers use bounded timeouts, retries, exponential backoff, and per-connector circuit breakers; tune these with `PROVIDER_TIMEOUT_MS`, `PROVIDER_RETRIES`, `PROVIDER_FAILURE_THRESHOLD`, and `PROVIDER_CIRCUIT_RESET_MS`.
+
+The control plane supports health-aware data-plane candidates (`/api/admin/topology/candidates`), fulfillment nodes and node inventory (`/api/admin/fulfillment/nodes`), configurable advertising campaigns and event attribution (`/api/admin/ads/campaigns`, `/api/ads/events`), compliance controls, backup verification records, integration health checks, and aggregated analytics. Runtime clients can use `sdk/mobile-client.mjs` from React Native, Expo, Capacitor, or another mobile shell with secure injected token storage.
+
+Promotions and coupons are managed through `/api/admin/promotions`; checkout accepts `couponCode` and records atomic redemptions. Notifications, disputes, seller order views, and refresh-token logout are available through their authenticated API routes. The versioned API contract is `openapi.yaml`; operational procedures are documented in `OPERATIONS_RUNBOOK.md`.
+
+The complete configuration-level domain registry is documented in `PLATFORM_CONTROL_PLANE.md`. Use the versioned control-plane APIs for infrastructure, fulfillment, ML, search, marketplace, finance, customer, security, reliability, scale, and integration settings. Cloud credentials and provider secrets must remain in the encrypted secret mechanism or deployment secret manager; control JSON accepts references, never plaintext secrets.
 
 ## Build and migrate
 
@@ -83,6 +92,9 @@ npm run check:server
 npm run test:kernel
 npm run build
 npm run test:e2e
+npm run test:load
 ```
 
 The E2E suite must run against a migrated, seeded disposable database in CI. Production deploys must also validate backups, restore procedures, secret rotation, connector health, outbox lag, database pool saturation, error rate, latency, and tenant-isolation probes.
+
+`test:load` is a bounded smoke/load check. Configure `LOAD_BASE_URL`, `LOAD_REQUESTS`, and `LOAD_CONCURRENCY`; use a dedicated disposable environment for larger capacity tests.
