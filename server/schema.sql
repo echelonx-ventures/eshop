@@ -143,41 +143,6 @@ create table if not exists catalog_publications (
 create index if not exists catalog_publications_lookup_idx on catalog_publications (tenant_id, universe_id, region_key, country_code, channel, status);
 create unique index if not exists catalog_publications_identity_idx on catalog_publications (tenant_id, universe_id, product_id, coalesce(region_key,''), coalesce(country_code,''), coalesce(channel,''));
 
-create table if not exists catalog_quality_issues (
-  id uuid primary key default gen_random_uuid(),
-  tenant_id text not null references tenants(id) on delete cascade,
-  universe_id text not null,
-  product_id uuid not null references products(id) on delete cascade,
-  variant_id uuid references product_variants(id) on delete cascade,
-  issue_key text not null,
-  severity text not null default 'warning' check (severity in ('info','warning','error','critical')),
-  status text not null default 'open' check (status in ('open','acknowledged','resolved','waived')),
-  field_path text,
-  message text not null,
-  evidence jsonb not null default '{}'::jsonb,
-  resolved_by uuid references users(id),
-  resolved_at timestamptz,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
-);
-create index if not exists catalog_quality_queue_idx on catalog_quality_issues (tenant_id, universe_id, status, severity, created_at desc);
-
-create table if not exists catalog_moderation_reviews (
-  id uuid primary key default gen_random_uuid(),
-  tenant_id text not null references tenants(id) on delete cascade,
-  universe_id text not null,
-  product_id uuid not null references products(id) on delete cascade,
-  variant_id uuid references product_variants(id) on delete cascade,
-  status text not null default 'pending' check (status in ('pending','approved','rejected','escalated')),
-  review_type text not null default 'catalog' check (review_type in ('catalog','brand','safety','counterfeit','content','compliance')),
-  reviewer_id uuid references users(id),
-  decision jsonb not null default '{}'::jsonb,
-  evidence jsonb not null default '{}'::jsonb,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
-);
-create index if not exists catalog_moderation_queue_idx on catalog_moderation_reviews (tenant_id, universe_id, status, created_at);
-
 create table if not exists catalog_import_jobs (
   id uuid primary key default gen_random_uuid(),
   tenant_id text not null references tenants(id) on delete cascade,
@@ -253,6 +218,41 @@ create table if not exists product_variants (
   updated_at timestamptz not null default now(),
   unique (tenant_id, universe_id, sku)
 );
+
+create table if not exists catalog_quality_issues (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  universe_id text not null,
+  product_id uuid not null references products(id) on delete cascade,
+  variant_id uuid references product_variants(id) on delete cascade,
+  issue_key text not null,
+  severity text not null default 'warning' check (severity in ('info','warning','error','critical')),
+  status text not null default 'open' check (status in ('open','acknowledged','resolved','waived')),
+  field_path text,
+  message text not null,
+  evidence jsonb not null default '{}'::jsonb,
+  resolved_by uuid references users(id),
+  resolved_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists catalog_quality_queue_idx on catalog_quality_issues (tenant_id, universe_id, status, severity, created_at desc);
+
+create table if not exists catalog_moderation_reviews (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id text not null references tenants(id) on delete cascade,
+  universe_id text not null,
+  product_id uuid not null references products(id) on delete cascade,
+  variant_id uuid references product_variants(id) on delete cascade,
+  status text not null default 'pending' check (status in ('pending','approved','rejected','escalated')),
+  review_type text not null default 'catalog' check (review_type in ('catalog','brand','safety','counterfeit','content','compliance')),
+  reviewer_id uuid references users(id),
+  decision jsonb not null default '{}'::jsonb,
+  evidence jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists catalog_moderation_queue_idx on catalog_moderation_reviews (tenant_id, universe_id, status, created_at);
 
 create table if not exists catalog_identifiers (
   id uuid primary key default gen_random_uuid(),
